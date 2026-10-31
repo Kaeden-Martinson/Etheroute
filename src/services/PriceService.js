@@ -31,18 +31,7 @@ class PriceService {
    */
   async tickUpdate() {
     try {
-      const headers = {};
-      if (process.env.COINGECKO_API_KEY) headers['x-cg-demo-api-key'] = process.env.COINGECKO_API_KEY;
-
-      const response = await fetch(COINGECKO_URL, { headers, signal: AbortSignal.timeout(10_000) });
-      if (!response.ok) {
-        // 429 is the common one on the keyless tier. The body is JSON with a
-        // status.error_message; reading `data.ethereum.usd` off it threw a
-        // TypeError that hid the real reason.
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const data = await response.json();
+      const data = await this._fetchPrices();
 
       // The four original chains must all be present - a partial answer is
       // an error, as before. A newer chain missing its rate is logged and
@@ -67,6 +56,34 @@ class PriceService {
       this.lastError = error.message;
       console.error("Error fetching prices from CoinGecko:", error.message);
     }
+  }
+
+  /**
+   * One CoinGecko /simple/price request, returning the parsed body or throwing.
+   * When a demo key is configured we try it first and, on any failure, fall
+   * back to a single keyless request. The demo tier's monthly 10k-credit cap
+   * answers with HTTP 429 (error_code 10006) once spent; without the fallback
+   * every keyed fetch then threw, updatedAt never advanced, and the cached rate
+   * went stale until the quota reset. Keyless has its own per-minute limit, so
+   * it is a fallback, not the primary.
+   */
+  async _fetchPrices() {
+    const key = process.env.COINGECKO_API_KEY;
+    const attempts = key ? [key, null] : [null];
+    let lastError;
+    for (const useKey of attempts) {
+      try {
+        const headers = useKey ? { 'x-cg-demo-api-key': useKey } : {};
+        const response = await fetch(COINGECKO_URL, { headers, signal: AbortSignal.timeout(10_000) });
+        // The error body is JSON with a status.error_message; reading a rate off
+        // it threw a TypeError that hid the real reason, so surface the status.
+        if (!response.ok) throw new Error(`HTTP ${response.status}${useKey ? ' (keyed)' : ' (keyless)'}`);
+        return await response.json();
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
   }
 
   /** USD rate for a chain code, or 0 when it has not loaded. */
@@ -97,13 +114,14 @@ class PriceService {
 
     this.tickUpdate(); // Initial fetch
 
+    const intervalMs = Math.max(30, config.pricePollSeconds || 300) * 1000;
     this._timer = setInterval(async () => {
       try {
         await this.tickUpdate();
       } catch (error) {
         console.error("Error in price update loop:", error.message);
       }
-    }, 60 * 1000);
+    }, intervalMs);
 
     // Do not hold the process open on this timer alone, so the app can shut
     // down cleanly and short-lived scripts can exit.

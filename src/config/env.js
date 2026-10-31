@@ -121,6 +121,13 @@ const config = {
   // amount or a withdrawal quote.
   priceMaxAgeMinutes: intFromEnv('PRICE_MAX_AGE_MINUTES', 15),
 
+  // How often to refresh the price feed. The CoinGecko demo tier allows only
+  // 10,000 calls/month (~1 every 4.5 min), so a 60s poll burns the whole
+  // monthly quota in under a week and then 429s. 300s stays under the cap with
+  // room for the keyless fallback, and PRICE_MAX_AGE_MINUTES=15 still spans
+  // several polls so one failed fetch never trips the staleness guard.
+  pricePollSeconds: intFromEnv('PRICE_POLL_SECONDS', 300),
+
   payouts: {
     platformFeeRate: Number(process.env.PLATFORM_FEE_RATE || '0.05'),
     // A transfer still unconfirmed after this window is failed out by the reaper
