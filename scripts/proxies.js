@@ -3,6 +3,11 @@
  * The proxy pool: what is in it, whether it works, and refreshing it.
  *
  *   node scripts/proxies.js                 what the pool is
+ *
+ * The pool is three sources: PROXY_LIST in the environment, the entries in
+ * proxies/proxies.json, and the provider's downloaded list. This reads all
+ * three, the same way the server does - a script that checks a different
+ * pool than the one serving requests is worse than no script.
  *   node scripts/proxies.js --refresh       download the provider's list now
  *   node scripts/proxies.js --check         try some of them against a real request
  *   node scripts/proxies.js --check --written  try the ones in proxies.json
@@ -109,6 +114,11 @@ async function pool(items, workers, each) {
 }
 
 async function main() {
+  const fromEnvRaw = (process.env.PROXY_LIST || process.env.PROXIES || '')
+    .split(/[\s,]+/).map((l) => l.trim()).filter(Boolean);
+  const defaults = process.env.PROXY_USERNAME
+    ? { username: process.env.PROXY_USERNAME, password: process.env.PROXY_PASSWORD || '' }
+    : {};
   const written = readFile();
   const listed = ProxyListService.cached();
 
@@ -133,14 +143,17 @@ async function main() {
 
   // Tagged by where it came from: "your file is dead and the downloaded
   // list is fine" is the answer most of the time, and a total hides it.
-  const fromFile = parseProxyList(written);
-  const fileKeys = new Set(fromFile.map((p) => p.key));
-  const fromList = parseProxyList(listed.entries).filter((p) => !fileKeys.has(p.key));
+  const fromEnv = parseProxyList(fromEnvRaw, defaults);
+  const envKeys = new Set(fromEnv.map((p) => p.key));
+  const fromFile = parseProxyList(written, defaults).filter((p) => !envKeys.has(p.key));
+  const fileKeys = new Set([...envKeys, ...fromFile.map((p) => p.key)]);
+  const fromList = parseProxyList(listed.entries, defaults).filter((p) => !fileKeys.has(p.key));
+  for (const p of fromEnv) p.origin = 'PROXY_LIST';
   for (const p of fromFile) p.origin = 'proxies.json';
   for (const p of fromList) p.origin = 'the list';
-  const pool_ = [...fromFile, ...fromList];
+  const pool_ = [...fromEnv, ...fromFile, ...fromList];
   const ageHours = listed.at ? Math.round((Date.now() - listed.at) / 3600000) : null;
-  say(`${pool_.length} proxy(ies): ${written.length} written in proxies.json, ${listed.entries.length} from the downloaded list${ageHours === null ? '' : ` (${ageHours}h old)`}`);
+  say(`${pool_.length} proxy(ies): ${fromEnvRaw.length} in PROXY_LIST, ${written.length} written in proxies.json, ${listed.entries.length} from the downloaded list${ageHours === null ? '' : ` (${ageHours}h old)`}`);
   const endpoints = new Set(pool_.map((p) => p.endpoint));
   if (endpoints.size < pool_.length) {
     say(`${endpoints.size} endpoint(s) for ${pool_.length} entries - a backbone pool, where each credential is its own exit.`);
@@ -167,10 +180,17 @@ async function main() {
   // the job pruning needs: the downloaded list is replaced whole and never
   // pruned, so checking twenty thousand of it to delete none is only time.
   const subjects = flag('--written')
-    ? fromFile
+    ? [...fromEnv, ...fromFile]
     : flag('--all')
       ? pool_
-      : [...take(fromFile, Math.min(share, fromFile.length)), ...take(fromList, sampleSize - Math.min(share, fromFile.length))];
+      : (() => {
+        // half from the hand-written sources, half from the downloaded
+        // list: a sample of one source says nothing about the other, and
+        // "the file is dead, the list is fine" is the usual answer.
+        const byHand = [...fromEnv, ...fromFile];
+        const head = take(byHand, Math.min(share, byHand.length));
+        return [...head, ...take(fromList, sampleSize - head.length)];
+      })();
   say();
   say(`Checking ${subjects.length}${flag('--all') ? '' : ` of ${pool_.length}`} against ${PROBE}, ${CONCURRENCY} at a time…`);
 
@@ -189,7 +209,7 @@ async function main() {
   });
 
   say();
-  for (const origin of ['proxies.json', 'the list']) {
+  for (const origin of ['PROXY_LIST', 'proxies.json', 'the list']) {
     const tried = subjects.filter((p) => p.origin === origin).length;
     if (!tried) continue;
     const ok = good.filter((g) => g.proxy.origin === origin).length;
@@ -230,7 +250,7 @@ async function main() {
   // on the next refresh, so editing it here would be undone and confusing.
   const deadKeys = new Set(bad.map((b) => b.proxy.key));
   const keep = written.filter((entry) => {
-    const parsed = parseProxyEntry(entry);
+    const parsed = parseProxyEntry(entry, defaults);
     return !parsed || !deadKeys.has(parsed.key);
   });
   if (keep.length === written.length) {

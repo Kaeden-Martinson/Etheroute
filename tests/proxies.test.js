@@ -186,6 +186,41 @@ describe('Choosing an exit', () => {
     assert.ok(after.some((p) => p.endpoint === first.endpoint), 'the cooldown is up: picked again');
   });
 
+  test('a pool given in the environment, because a deploy does not carry proxies/', () => {
+    // proxies/ is gitignored - it holds credentials - so a deployed server
+    // has no file and no cache, and before PROXY_LIST it had no way to be
+    // given a pool at all: it ran whatever stale file happened to be on the
+    // box, failed every request to it, and went direct without saying so.
+    const before = { list: process.env.PROXY_LIST, user: process.env.PROXY_USERNAME, pass: process.env.PROXY_PASSWORD };
+    try {
+      process.env.PROXY_LIST = '9.9.9.1:8080:u:p, 9.9.9.2:8080\n9.9.9.3:8080';
+      process.env.PROXY_USERNAME = 'shared';
+      process.env.PROXY_PASSWORD = 'secret';
+      const service = new ProxyService();
+      const mine = service.proxies.filter((p) => p.host.startsWith('9.9.9.'));
+      assert.strictEqual(mine.length, 3, 'commas, newlines and spaces all separate');
+
+      const own = mine.find((p) => p.host === '9.9.9.1');
+      assert.strictEqual(own.username, 'u', 'an entry with its own credentials keeps them');
+      const shared = mine.find((p) => p.host === '9.9.9.2');
+      assert.strictEqual(shared.username, 'shared', 'one without takes the shared pool login');
+      assert.strictEqual(shared.url, 'http://shared:secret@9.9.9.2:8080');
+
+      // and the start-up line says where they came from, which is the
+      // quickest way to tell which pool a server is actually running
+      const logs = [];
+      const log = console.log;
+      console.log = (...a) => logs.push(a.join(' '));
+      try { service.loadProxies(); } finally { console.log = log; }
+      assert.match(logs.join('\n'), /3 from PROXY_LIST/);
+    } finally {
+      for (const [key, value] of [['PROXY_LIST', before.list], ['PROXY_USERNAME', before.user], ['PROXY_PASSWORD', before.pass]]) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test('a rotating gateway is never benched: the failure belongs to one exit, not to it', () => {
     const service = withPool([{ host: 'gw.example', port: 80, username: 'u', password: 'p', rotating: true }]);
     const gateway = service.getNextProxy();

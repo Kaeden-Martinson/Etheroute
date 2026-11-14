@@ -5,11 +5,23 @@
  * a proxy, so a chain's rate limit is spread across addresses rather than
  * spent from this one.
  *
- * The pool is two sources, together rather than either/or: the entries
- * written down in proxies/proxies.json, and a provider's downloaded list
- * (PROXY_LIST_URL, kept by ProxyListService). A known-good entry can be
- * pinned beside thousands of rotating ones, and every notation a provider
- * uses is read by parseProxyEntry.
+ * The pool is three sources, together rather than either/or:
+ *
+ *   PROXY_LIST            entries in the environment, separated by commas,
+ *                         newlines or spaces
+ *   proxies/proxies.json  entries written down in the project
+ *   PROXY_LIST_URL        a provider's downloaded list, cached by
+ *                         ProxyListService
+ *
+ * PROXY_LIST exists because proxies/ is gitignored - it holds credentials -
+ * so a deploy does not carry it, and a server configured only through its
+ * environment had no way to be given a pool at all. Settings travel with
+ * the deploy; a file in the working tree does not.
+ *
+ * A known-good entry can be pinned beside thousands of rotating ones, and
+ * every notation a provider uses is read by parseProxyEntry. Where entries
+ * carry no credentials of their own, PROXY_USERNAME and PROXY_PASSWORD
+ * fill them in, which is what a provider means by a shared pool login.
  *
  * ── Two things that cost a day each, written down so they are not redone ──
  *
@@ -59,6 +71,24 @@ const PROXIES_ENABLED = (process.env.PROXY_MODE || 'on').toLowerCase() !== 'off'
 // is that its own address must not be used - there the request fails
 // against the pool it chose rather than quietly leaving from here.
 const DIRECT_FALLBACK = process.env.PROXY_DIRECT_FALLBACK !== '0';
+
+/**
+ * Entries given in the environment. One variable holding many, so the
+ * separator is generous: a newline, a comma or whitespace. PROXIES is
+ * accepted as the same thing, since that is the name an operator reaches
+ * for first.
+ */
+function readEnvList() {
+  const raw = process.env.PROXY_LIST || process.env.PROXIES || '';
+  return raw.split(/[\s,]+/).map((line) => line.trim()).filter(Boolean);
+}
+
+/** A shared pool login, for entries that carry no credentials of their own. */
+function envCredentials() {
+  const username = process.env.PROXY_USERNAME || '';
+  const password = process.env.PROXY_PASSWORD || '';
+  return username ? { username, password } : {};
+}
 
 /** In place, Fisher-Yates: the pool is walked from the top, so its order is its fairness. */
 function shuffle(list) {
@@ -110,11 +140,13 @@ class ProxyService {
   }
 
   /**
-   * Build the pool: the file, then whatever is cached from the provider's
-   * list. Both, de-duplicated by host:port, the file first so a pinned
-   * entry's own credentials win.
+   * Build the pool: the environment, then the file, then whatever is cached
+   * from the provider's list. All three, de-duplicated by exit, in that
+   * order - so an entry pinned by hand keeps its own credentials, and a
+   * stale copy of it further down the list does not replace them.
    */
   loadProxies() {
+    const fromEnv = readEnvList();
     const written = this.readFile();
     const listed = ProxyListService.cached();
     this.listSource = listed.entries.length ? { count: listed.entries.length, at: listed.at } : null;
@@ -123,7 +155,7 @@ class ProxyService {
     // of dead entries at the head of the file costs every one of the first
     // requests a failed round trip before it falls through - and with the
     // same order every boot, the same entries carry the load each time.
-    this.proxies = shuffle(parseProxyList([...written, ...listed.entries]));
+    this.proxies = shuffle(parseProxyList([...fromEnv, ...written, ...listed.entries], envCredentials()));
     this.currentIndex = 0;
     for (const dispatcher of this.dispatchers.values()) {
       try { dispatcher.close(); } catch { /* already gone */ }
@@ -132,6 +164,7 @@ class ProxyService {
     this.agentCache.clear();
 
     const bits = [`${this.proxies.length} usable`];
+    if (fromEnv.length) bits.push(`${fromEnv.length} from PROXY_LIST`);
     if (written.length) bits.push(`${written.length} from proxies.json`);
     if (listed.entries.length) bits.push(`${listed.entries.length} from the downloaded list`);
     console.log(`[ProxyService] ${bits.join(', ')}${PROXIES_ENABLED ? '' : ' (PROXY_MODE=off, all ignored)'}`);

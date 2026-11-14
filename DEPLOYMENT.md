@@ -315,14 +315,27 @@ addresses instead of spending every limit from this server's one.
 
 #### The proxy pool
 
-Two sources, together:
+Three sources, together:
 
-- `proxies/proxies.json` — entries written down by hand. Any notation:
-  `host:port`, `host:port:user:pass`, `user:pass@host:port`, a URL, or the old
-  object form.
+- `PROXY_LIST` — entries in the environment, separated by commas, newlines or
+  spaces. **This is the one to use on a deployed server:** `proxies/` is
+  gitignored, because it holds credentials, so a deploy does not carry it and
+  a server configured only through its environment would have no pool at all.
+- `proxies/proxies.json` — entries written down in the project.
 - A provider's downloaded list. Put the download link in `PROXY_LIST_URL`;
   the list is cached under `proxies/` and refreshed when the cache is older
   than `PROXY_LIST_MAX_AGE_MS` (12 hours by default).
+
+Any notation, in any of the three: `host:port`, `host:port:user:pass`,
+`user:pass@host:port`, a URL, or the old object form in the file. Entries
+written without credentials of their own take `PROXY_USERNAME` and
+`PROXY_PASSWORD`, which is what a provider means by a shared pool login.
+
+The three are de-duplicated by exit in that order, so an entry pinned by hand
+keeps its own credentials and a stale copy of it in the downloaded list does
+not replace them. The start-up line names each source and its count, which is
+the quickest way to tell which pool a server is actually running:
+`20000 usable, 20000 from the downloaded list`.
 
 A provider's backbone plan is one host with thousands of usernames, each its
 own exit address — so the pool is keyed on the credential, not on `host:port`.
