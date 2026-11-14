@@ -310,9 +310,52 @@ limits by source IP:
 The app protects those budgets in three places: a wallet's balance is re-read
 at most every 30 seconds however often `/api/wallets/list` is called; a
 checkout session is checked at most every 15 seconds however often its status
-is polled; and `proxies/proxies.json`, when present, spreads the reads across
-addresses (dead proxies are sidelined for ten minutes and the request goes
-direct). Set `PROXY_MODE=off` to bypass the list.
+is polled; and the proxy pool, when configured, spreads the reads across many
+addresses instead of spending every limit from this server's one.
+
+#### The proxy pool
+
+Two sources, together:
+
+- `proxies/proxies.json` — entries written down by hand. Any notation:
+  `host:port`, `host:port:user:pass`, `user:pass@host:port`, a URL, or the old
+  object form.
+- A provider's downloaded list. Put the download link in `PROXY_LIST_URL`;
+  the list is cached under `proxies/` and refreshed when the cache is older
+  than `PROXY_LIST_MAX_AGE_MS` (12 hours by default).
+
+A provider's backbone plan is one host with thousands of usernames, each its
+own exit address — so the pool is keyed on the credential, not on `host:port`.
+Keying on the endpoint would collapse twenty thousand exits into one entry,
+which looks like a working pool and behaves like a single address.
+
+Day to day:
+
+```bash
+npm run proxies           # what the pool is
+npm run proxies:refresh   # download the provider's list now
+npm run proxies:check     # try a sample against a real request
+node scripts/proxies.js --check --written --prune   # drop dead hand-written entries
+```
+
+`--check` asks each proxy to fetch a page that reports the caller's address,
+so it answers both questions at once: does the tunnel work, and is the exit
+really a different address. The report is split by source, because "the file
+is dead and the downloaded list is fine" is the usual answer and a total hides
+it. `--prune` rewrites `proxies.json` only — the downloaded list is replaced
+whole by the next refresh.
+
+**Run `npm run proxies:refresh` when the plan renews.** The provider reissues
+the credentials, and the symptom of a stale list is `407` on every entry,
+which reads exactly like the provider being down.
+
+Nothing logs a credential: an entry is named by its endpoint plus six
+characters of a digest, which is enough to tell two exits apart in a log.
+`proxies/` is gitignored. A proxy that fails is sidelined for
+`PROXY_COOLDOWN_MS` (10 minutes) and the request goes direct; set
+`PROXY_DIRECT_FALLBACK=0` where leaving from this server's address is worse
+than not leaving at all, and `PROXY_MODE=off` to ignore the pool without
+deleting it. The start-up log prints one line saying how many are loaded.
 
 The API's own limits are in `RATE_LIMIT_*`. They are two-layer: a per-IP
 ceiling before authentication, and a per-account budget after it. **For a

@@ -20,6 +20,9 @@
     "fees:collect": "node scripts/collect-fees.js",
     "wallet:explain": "node scripts/explain-wallet.js",
     "owner": "node scripts/owner.js",
+    "proxies": "node scripts/proxies.js",
+    "proxies:refresh": "node scripts/proxies.js --refresh",
+    "proxies:check": "node scripts/proxies.js --check",
     "discord": "node discord/index.js",
     "discord:channels": "node discord/scripts/channels.js",
     "telegram": "node telegram/index.js",
@@ -60,6 +63,7 @@
     "qrcode": "^1.5.4",
     "tiny-secp256k1": "^2.2.4",
     "tweetnacl": "^1.0.3",
+    "undici": "^6.28.1",
     "uuid": "^9.0.1",
     "xrpl": "^5.3.0"
   },

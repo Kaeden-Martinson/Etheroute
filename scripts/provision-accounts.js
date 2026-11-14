@@ -19,7 +19,7 @@
 const path = require('path');
 const fs = require('fs');
 const { HttpsProxyAgent } = require('https-proxy-agent');
-const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
+// node's own fetch: nothing here needs an agent, and node-fetch was never a declared dependency
 
 const sideshiftAccountService = require('../src/services/SideshiftAccountService');
 

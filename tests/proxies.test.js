@@ -1,0 +1,274 @@
+/**
+ * The proxy pool: reading a provider's list in whichever notation it comes
+ * in, keeping the download, and choosing an exit for each request without
+ * ever printing a credential.
+ *
+ * Nothing here touches the network. What a proxy does once dialled is the
+ * provider's business; what is tested is everything this side of the
+ * socket, which is where every bug so far has been.
+ */
+'use strict';
+
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-long-enough-for-validation-32';
+process.env.KEY_ENCRYPTION_KEY = process.env.KEY_ENCRYPTION_KEY || 'test-key-encryption-secret-32-chars-min';
+process.env.DATA_DIR = process.env.DATA_DIR || require('node:fs').mkdtempSync(
+  require('node:path').join(require('node:os').tmpdir(), 'etheroute-test-')
+);
+
+const { test, describe } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { parseProxyEntry, parseProxyList } = require('../src/utils/proxyEntry');
+const ProxyListService = require('../src/services/ProxyListService');
+const { ProxyService } = require('../src/services/ProxyService');
+
+const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf-8').replace(/\r\n/g, '\n');
+
+describe('Reading one line of a provider\'s list', () => {
+  test('every notation a provider hands you, and a credential-free label for the log', () => {
+    const shared = { username: 'shared', password: 'secret' };
+
+    const bare = parseProxyEntry('1.2.3.4:8080', shared);
+    assert.strictEqual(bare.endpoint, '1.2.3.4:8080');
+    assert.strictEqual(bare.url, 'http://shared:secret@1.2.3.4:8080', 'the pool\'s credentials fill in');
+
+    const own = parseProxyEntry('1.2.3.4:8080:user:pass', shared);
+    assert.strictEqual(own.username, 'user', 'its own beat the pool\'s');
+    assert.strictEqual(own.url, 'http://user:pass@1.2.3.4:8080');
+
+    assert.strictEqual(parseProxyEntry('user:pass@1.2.3.4:8080').url, 'http://user:pass@1.2.3.4:8080');
+    assert.strictEqual(parseProxyEntry('http://user:pass@1.2.3.4:8080').url, 'http://user:pass@1.2.3.4:8080');
+    assert.strictEqual(parseProxyEntry({ ip: '1.2.3.4', port: 8080, username: 'u', password: 'p' }).url, 'http://u:p@1.2.3.4:8080');
+    assert.strictEqual(parseProxyEntry({ host: '1.2.3.4', port: '8080' }).url, 'http://1.2.3.4:8080', 'no credentials, none invented');
+
+    // a password may contain a colon; everything after the third field is it
+    assert.strictEqual(parseProxyEntry('1.2.3.4:8080:user:pa:ss').url, 'http://user:pa%3Ass@1.2.3.4:8080');
+    assert.strictEqual(parseProxyEntry({ host: '1.2.3.4', port: 1, rotating: true }).rotating, true);
+
+    // the label is the only form fit to print
+    for (const entry of ['1.2.3.4:8080:user:hunter2', { ip: '1.2.3.4', port: 8080, username: 'user', password: 'hunter2' }]) {
+      const { label } = parseProxyEntry(entry);
+      assert.ok(!label.includes('hunter2') && !label.includes('user'), `the label keeps the credential out: ${label}`);
+      assert.ok(label.startsWith('1.2.3.4:8080'), 'and still names the endpoint');
+    }
+  });
+
+  test('a line it cannot read costs that line and nothing else', () => {
+    for (const bad of ['', '   ', 'rubbish', ':::', '1.2.3.4:', '1.2.3.4:0', '1.2.3.4:99999', '1.2.3.4:http', null, undefined, 42, {}, { port: 80 }]) {
+      assert.strictEqual(parseProxyEntry(bad), null, JSON.stringify(bad));
+    }
+    const list = parseProxyList(['1.2.3.4:8080', 'rubbish', '', '5.6.7.8:9090']);
+    assert.deepStrictEqual(list.map((p) => p.endpoint), ['1.2.3.4:8080', '5.6.7.8:9090']);
+  });
+
+  test('a backbone pool is many exits on one host, and is not collapsed into one', () => {
+    // Twenty thousand entries on one host and port, told apart only by the
+    // username. Keying on host:port leaves a pool of one - which is how a
+    // pool of twenty thousand comes to behave like a single address.
+    const lines = Array.from({ length: 500 }, (_, i) => `p.example.io:80:user-${i}:pw`);
+    const pool = parseProxyList(lines);
+    assert.strictEqual(pool.length, 500);
+    assert.strictEqual(new Set(pool.map((p) => p.key)).size, 500, 'every credential is its own entry');
+    assert.strictEqual(new Set(pool.map((p) => p.endpoint)).size, 1, 'on one endpoint');
+    assert.strictEqual(new Set(pool.map((p) => p.label)).size, 500, 'and tells them apart in a log');
+
+    // the same line twice is still one entry
+    assert.strictEqual(parseProxyList(['a.io:80:u:p', 'a.io:80:u:p']).length, 1);
+    assert.strictEqual(parseProxyList(['a.io:80:u:p', 'a.io:80:other:p']).length, 2);
+  });
+});
+
+describe('The downloaded list', () => {
+  test('the format a provider sends in, usable lines out, rubbish dropped', () => {
+    const body = [
+      '1.2.3.4:8080:user:pass',
+      '',
+      '# a comment',
+      'not-a-proxy',
+      '5.6.7.8:9090',
+      '   9.9.9.9:1:u:p   ',
+    ].join('\n');
+    assert.deepStrictEqual(ProxyListService.parse(body), ['1.2.3.4:8080:user:pass', '5.6.7.8:9090', '9.9.9.9:1:u:p']);
+    assert.deepStrictEqual(ProxyListService.parse(''), []);
+  });
+
+  // The cache is one file beside the project, and a refresh replaces it.
+  // The pool on this machine is real, so it is set aside for the length of
+  // these tests and put back afterwards - a test run must not cost the
+  // machine its list.
+  const guard = (body) => {
+    const had = fs.existsSync(ProxyListService.CACHE) ? fs.readFileSync(ProxyListService.CACHE) : null;
+    const restore = () => {
+      if (had) fs.writeFileSync(ProxyListService.CACHE, had);
+      else try { fs.unlinkSync(ProxyListService.CACHE); } catch { /* never existed */ }
+    };
+    return { restore, had };
+  };
+
+  test('a download that fails leaves the cached list in place rather than the pool empty', async () => {
+    const { restore } = guard();
+    try {
+      const ok = async () => ({ ok: true, text: async () => '1.2.3.4:8080:u:p\n5.6.7.8:9090:u:p' });
+      const fresh = await ProxyListService.entries({ url: 'https://example.invalid/list', fetchImpl: ok, force: true });
+      assert.strictEqual(fresh.source, 'downloaded');
+      assert.deepStrictEqual(fresh.entries, ['1.2.3.4:8080:u:p', '5.6.7.8:9090:u:p']);
+      // and it is on disk, whole: written to a sibling and renamed over
+      assert.deepStrictEqual(ProxyListService.cached().entries, fresh.entries);
+
+      const fails = async () => { throw new Error('ECONNREFUSED'); };
+      const broken = await ProxyListService.entries({ url: 'https://example.invalid/list', fetchImpl: fails, force: true });
+      assert.match(broken.source, /the refresh failed/);
+      assert.strictEqual(broken.entries.length, 2, 'the cached list is still handed back');
+
+      const notOk = async () => ({ ok: false, status: 403, text: async () => '' });
+      assert.match((await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: notOk, force: true })).source, /HTTP 403/);
+
+      const empty = async () => ({ ok: true, text: async () => '\n\n' });
+      assert.match((await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: empty, force: true })).source, /was empty/);
+
+      // none of the three failures replaced what was cached
+      assert.strictEqual(ProxyListService.cached().entries.length, 2);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a fresh cache is not downloaded again; a stale one is', async () => {
+    const { restore } = guard();
+    try {
+      let downloads = 0;
+      const counting = async () => { downloads += 1; return { ok: true, text: async () => '1.2.3.4:8080:u:p' }; };
+      await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: counting, force: true });
+      const before = downloads;
+      await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: counting });
+      assert.strictEqual(downloads, before, 'fresh: left alone');
+      await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: counting, now: Date.now() + ProxyListService.MAX_AGE_MS + 1000 });
+      assert.strictEqual(downloads, before + 1, 'stale: downloaded again');
+    } finally {
+      restore();
+    }
+  });
+
+  test('with no list configured it says so rather than pretending to have one', async () => {
+    const got = await ProxyListService.entries({});
+    assert.ok(['cached', 'no list configured'].includes(got.source), got.source);
+  });
+});
+
+describe('Choosing an exit', () => {
+  /** A service with a pool of its own, not the machine's file. */
+  function withPool(lines) {
+    const service = new ProxyService();
+    service.proxies = parseProxyList(lines);
+    service.currentIndex = 0;
+    service.cooldowns.clear();
+    return service;
+  }
+
+  test('rotation walks the pool and comes round', () => {
+    const service = withPool(['1.1.1.1:80:u:p', '2.2.2.2:80:u:p', '3.3.3.3:80:u:p']);
+    const seen = [service.getNextProxy(), service.getNextProxy(), service.getNextProxy(), service.getNextProxy()];
+    assert.deepStrictEqual(seen.map((p) => p.endpoint), ['1.1.1.1:80', '2.2.2.2:80', '3.3.3.3:80', '1.1.1.1:80']);
+  });
+
+  test('a proxy that failed is skipped until its cooldown is up, and comes back after', () => {
+    const service = withPool(['1.1.1.1:80:u:p', '2.2.2.2:80:u:p']);
+    const first = service.getNextProxy();
+    service.markBad(first, 'fetch failed');
+    const picks = [service.getNextProxy(), service.getNextProxy(), service.getNextProxy()];
+    assert.ok(picks.every((p) => p.endpoint !== first.endpoint), 'benched: not picked');
+
+    service.cooldowns.set(first.key, Date.now() - 1);
+    const after = [service.getNextProxy(), service.getNextProxy()];
+    assert.ok(after.some((p) => p.endpoint === first.endpoint), 'the cooldown is up: picked again');
+  });
+
+  test('a rotating gateway is never benched: the failure belongs to one exit, not to it', () => {
+    const service = withPool([{ host: 'gw.example', port: 80, username: 'u', password: 'p', rotating: true }]);
+    const gateway = service.getNextProxy();
+    service.markBad(gateway, 'fetch failed');
+    assert.strictEqual(service.cooldowns.size, 0);
+    assert.strictEqual(service.getNextProxy().endpoint, 'gw.example:80');
+  });
+
+  test('with every proxy benched it goes direct, unless the whole point is not to', () => {
+    const service = withPool(['1.1.1.1:80:u:p']);
+    service.markBad(service.getNextProxy(), 'dead');
+    assert.strictEqual(service.getNextProxy(), null, 'null means: leave from this machine');
+
+    const empty = withPool([]);
+    assert.strictEqual(empty.getNextProxy(), null);
+  });
+
+  test('what is logged names the exit and keeps the credential', () => {
+    const service = withPool(['1.1.1.1:80:user:hunter2']);
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      service.markBad(service.getNextProxy(), 'refused https://api.example/x?apikey=SECRETKEY');
+    } finally {
+      console.warn = original;
+    }
+    assert.strictEqual(warnings.length, 1);
+    assert.ok(warnings[0].includes('1.1.1.1:80'), 'the endpoint is named');
+    assert.ok(!warnings[0].includes('hunter2') && !warnings[0].includes('user'), 'the credential is not');
+    assert.ok(warnings[0].includes('apikey=[redacted]'), 'nor is a key in the url it quotes');
+    assert.ok(service.getCurrentProxyInfo().startsWith('1.1.1.1:80'));
+    assert.ok(!service.getCurrentProxyInfo().includes('hunter2'));
+  });
+
+  test('a connection pool per proxy, kept, and only so many at once', () => {
+    const service = withPool(Array.from({ length: 40 }, (_, i) => `p.example:80:user-${i}:pw`));
+    service.maxDispatchers = 5;
+    const first = service.proxies[0];
+    assert.strictEqual(service.dispatcherFor(first), service.dispatcherFor(first), 'the same proxy keeps its own');
+    for (const proxy of service.proxies.slice(0, 20)) service.dispatcherFor(proxy);
+    assert.ok(service.dispatchers.size <= 5, `held ${service.dispatchers.size}, not twenty thousand`);
+  });
+
+  test('the stats and the one-line description give the shape without a secret', () => {
+    const service = withPool(['1.1.1.1:80:user:hunter2', '2.2.2.2:80:user:hunter2']);
+    service.markBad(service.getNextProxy(), 'dead');
+    const stats = service.getStats();
+    assert.strictEqual(stats.totalProxies, 2);
+    assert.strictEqual(stats.coolingDown, 1);
+    assert.strictEqual(stats.usable, 1);
+    const line = service.describe();
+    assert.match(line, /2 proxy\(ies\), 1 benched/);
+    assert.ok(!line.includes('hunter2'));
+  });
+});
+
+describe('Wired in', () => {
+  test('the service, the script and the settings agree on what exists', () => {
+    const pkg = JSON.parse(read('package.json'));
+    assert.ok(pkg.dependencies.undici, 'undici is declared - it was being used undeclared, through whatever pulled it in');
+    assert.strictEqual(pkg.scripts.proxies, 'node scripts/proxies.js');
+    assert.ok(pkg.scripts['proxies:refresh'] && pkg.scripts['proxies:check']);
+
+    const env = read('.env.example');
+    for (const key of ['PROXY_LIST_URL', 'PROXY_MODE', 'PROXY_COOLDOWN_MS', 'PROXY_DIRECT_FALLBACK']) {
+      assert.ok(env.includes(key), key);
+    }
+
+    const service = read('src/services/ProxyService.js');
+    assert.ok(service.includes("require('undici')"), 'the fetch path is undici, which takes a dispatcher');
+    assert.ok(!/require\(['"]node-fetch/.test(service), 'and not node-fetch, which was never a declared dependency');
+    assert.ok(!/require\(['"]node-fetch/.test(read('scripts/provision-accounts.js')), 'nor anywhere else');
+    assert.ok(service.includes('shuffle(parseProxyList'), 'the pool is shuffled, so a dead block does not sit at the head');
+
+    // every caller still finds the surface it uses
+    for (const method of ['fetch', 'parseRetryAfter', 'isRateLimited', 'getCurrentProxyInfo', 'getStats', 'getAgents']) {
+      assert.strictEqual(typeof require('../src/services/ProxyService')[method], 'function', method);
+    }
+  });
+
+  test('the proxy list and its cache stay out of git', () => {
+    const ignored = read('.gitignore');
+    assert.ok(ignored.includes('proxies/'), 'the pool carries credentials and is not committed');
+  });
+});

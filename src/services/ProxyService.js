@@ -1,243 +1,296 @@
+'use strict';
+
+/**
+ * Every explorer and public-RPC request the server makes can leave through
+ * a proxy, so a chain's rate limit is spread across addresses rather than
+ * spent from this one.
+ *
+ * The pool is two sources, together rather than either/or: the entries
+ * written down in proxies/proxies.json, and a provider's downloaded list
+ * (PROXY_LIST_URL, kept by ProxyListService). A known-good entry can be
+ * pinned beside thousands of rotating ones, and every notation a provider
+ * uses is read by parseProxyEntry.
+ *
+ * ── Two things that cost a day each, written down so they are not redone ──
+ *
+ * NODE'S GLOBAL fetch IGNORES AN `agent`. It is backed by the undici
+ * bundled into node, which has no such option, so the proxies configured
+ * here were never used - every request left from this address and shared
+ * its rate limit while the pool sat there looking configured. This went
+ * through node-fetch to fix that, which worked, but node-fetch was never a
+ * declared dependency: it resolved because something else pulled it in, so
+ * an `npm ci` that dropped it would have put every proxied request back on
+ * this address - silently, because the failure path here is to go direct.
+ *
+ * SO: undici's own fetch, with its own ProxyAgent, as a declared
+ * dependency. And note the trap underneath that one - a ProxyAgent from
+ * the npm package handed to `globalThis.fetch` is a different class than
+ * the bundled undici expects, and is quietly ignored. The package's fetch
+ * and the package's dispatcher, or neither.
+ *
+ * A proxy that will not connect, or refuses our credentials, is benched
+ * for a while and the request goes direct rather than failing: a dead
+ * proxy must not take a balance check or a broadcast with it.
+ */
+
 const fs = require('fs');
 const path = require('path');
-const https = require('https');
-const http = require('http');
 const { HttpProxyAgent } = require('http-proxy-agent');
 const { HttpsProxyAgent } = require('https-proxy-agent');
+const { fetch: undiciFetch, ProxyAgent } = require('undici');
 
-// Node's built-in fetch (undici) ignores the `agent` option entirely, so the
-// proxies configured here were never used - every explorer and RPC call left
-// from the server's own address, and shared that address's rate limit.
-// node-fetch honours agents, so proxied requests go through it.
-const nodeFetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
+const { parseProxyList } = require('../utils/proxyEntry');
+const ProxyListService = require('./ProxyListService');
 
 // How long a proxy is skipped after it fails to connect or refuses our
-// credentials. Long enough not to hammer a dead one; short enough to pick it
-// back up when it recovers.
-const PROXY_COOLDOWN_MS = 10 * 60 * 1000;
+// credentials. Long enough not to hammer a dead one; short enough to pick
+// it back up when it recovers.
+const PROXY_COOLDOWN_MS = Number(process.env.PROXY_COOLDOWN_MS || 10 * 60 * 1000);
 
 // Per-attempt timeout through a proxy. A proxy that is slow is a proxy that
 // is not helping.
-const PROXY_TIMEOUT_MS = 15_000;
+const PROXY_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 15_000);
 
-// Set PROXY_MODE=off to bypass the proxy list entirely without deleting it.
+// Set PROXY_MODE=off to bypass the pool entirely without deleting it.
 const PROXIES_ENABLED = (process.env.PROXY_MODE || 'on').toLowerCase() !== 'off';
 
-/** A message with any API key in a quoted URL's query string blanked. */
+// With every entry benched, fall back to this machine. Off by
+// PROXY_DIRECT_FALLBACK=0, for a deployment whose whole reason for a pool
+// is that its own address must not be used - there the request fails
+// against the pool it chose rather than quietly leaving from here.
+const DIRECT_FALLBACK = process.env.PROXY_DIRECT_FALLBACK !== '0';
+
+/** In place, Fisher-Yates: the pool is walked from the top, so its order is its fairness. */
+function shuffle(list) {
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+/** A message with any API key in a URL's query string blanked. */
 function redactKeys(text) {
   return String(text).replace(/([?&](?:apikey|api_key|key|token)=)[^&\s]+/gi, '$1[redacted]');
 }
 
 class ProxyService {
   constructor() {
+    /** @type {Array<{key,host,port,username,password,url,label,rotating}>} */
     this.proxies = [];
     this.currentIndex = 0;
-    // proxy "ip:port" -> timestamp it may be tried again
+    // "host:port" -> the time it may be tried again
     this.cooldowns = new Map();
+    this.dispatchers = new Map();
     this.agentCache = new Map();
+    // A backbone pool is twenty thousand exits on one host, and rotation
+    // walks all of them: a dispatcher per entry, each with its own
+    // connection pool, would be twenty thousand of them held for the life
+    // of the process. The most recently used are kept and the rest are
+    // closed - reopening a tunnel costs one handshake, which is cheaper
+    // than the memory and the sockets.
+    this.maxDispatchers = Number(process.env.PROXY_MAX_DISPATCHERS || 64);
+    this.listSource = null;
     this.loadProxies();
   }
 
   /**
-   * Load proxies from proxies.json file
+   * Build the pool: the file, then whatever is cached from the provider's
+   * list. Both, de-duplicated by host:port, the file first so a pinned
+   * entry's own credentials win.
    */
   loadProxies() {
+    const written = this.readFile();
+    const listed = ProxyListService.cached();
+    this.listSource = listed.entries.length ? { count: listed.entries.length, at: listed.at } : null;
+
+    // SHUFFLED, not in file order. Rotation starts at the top, so a block
+    // of dead entries at the head of the file costs every one of the first
+    // requests a failed round trip before it falls through - and with the
+    // same order every boot, the same entries carry the load each time.
+    this.proxies = shuffle(parseProxyList([...written, ...listed.entries]));
+    this.currentIndex = 0;
+    for (const dispatcher of this.dispatchers.values()) {
+      try { dispatcher.close(); } catch { /* already gone */ }
+    }
+    this.dispatchers.clear();
+    this.agentCache.clear();
+
+    const bits = [`${this.proxies.length} usable`];
+    if (written.length) bits.push(`${written.length} from proxies.json`);
+    if (listed.entries.length) bits.push(`${listed.entries.length} from the downloaded list`);
+    console.log(`[ProxyService] ${bits.join(', ')}${PROXIES_ENABLED ? '' : ' (PROXY_MODE=off, all ignored)'}`);
+    return this.proxies.length;
+  }
+
+  /** The entries written down by hand. Any notation; the old object shape included. */
+  readFile() {
+    const file = path.join(__dirname, '../../proxies/proxies.json');
     try {
-      const proxiesPath = path.join(__dirname, '../../proxies/proxies.json');
-      if (!fs.existsSync(proxiesPath)) {
-        console.warn('Proxies file not found, continuing without proxy support');
-        return;
-      }
-
-      const data = fs.readFileSync(proxiesPath, 'utf8');
-      this.proxies = JSON.parse(data);
-      
-      // Validate proxy structure
-      this.proxies.forEach((proxy, index) => {
-        if (!proxy.ip || !proxy.port) {
-          throw new Error(`Proxy ${index} missing required fields (ip, port)`);
-        }
-      });
-
-      console.log(`Loaded ${this.proxies.length} proxies from proxies.json`);
+      if (!fs.existsSync(file)) return [];
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(data)) return data;
+      if (data && Array.isArray(data.proxies)) return data.proxies;
+      return [];
     } catch (error) {
-      console.error('Error loading proxies:', error.message);
-      this.proxies = [];
+      console.error('[ProxyService] proxies.json could not be read:', error.message);
+      return [];
     }
   }
 
   /**
-   * Get next proxy in rotation
-   * @returns {Object|null} Proxy object or null if no proxies configured
+   * Refresh the downloaded list and rebuild the pool. Never throws: a list
+   * that will not download leaves the pool as it is.
+   *
+   * @returns {Promise<{count: number, source: string}>}
    */
-  getNextProxy() {
-    if (!PROXIES_ENABLED || this.proxies.length === 0) {
-      return null;
-    }
+  async refreshList({ force = false } = {}) {
+    const url = process.env.PROXY_LIST_URL || '';
+    const got = await ProxyListService.entries({ url, force });
+    this.loadProxies();
+    return { count: this.proxies.length, source: got.source };
+  }
 
-    // Skip proxies that recently failed. If every one is cooling down, go
-    // direct rather than wait.
+  /** The next proxy in rotation that is not benched, or null to go direct. */
+  getNextProxy() {
+    if (!PROXIES_ENABLED || this.proxies.length === 0) return null;
+
     const now = Date.now();
-    for (let i = 0; i < this.proxies.length; i++) {
+    for (let i = 0; i < this.proxies.length; i += 1) {
       const proxy = this.proxies[this.currentIndex];
       this.currentIndex = (this.currentIndex + 1) % this.proxies.length;
-
-      const until = this.cooldowns.get(this.proxyKey(proxy)) || 0;
-      if (until <= now) return proxy;
+      if ((this.cooldowns.get(proxy.key) || 0) <= now) return proxy;
     }
-    return null;
+
+    // Everything is benched. Either go direct, or hand back one of the pool
+    // so the caller fails against the addresses it chose.
+    if (DIRECT_FALLBACK) return null;
+    return this.proxies[Math.floor(Math.random() * this.proxies.length)];
   }
 
   proxyKey(proxy) {
-    return `${proxy.ip}:${proxy.port}`;
+    return proxy && (proxy.key || `${proxy.host || proxy.ip}:${proxy.port}`);
+  }
+
+  /** Keep the newest `maxDispatchers`; close what falls out. */
+  trimDispatchers() {
+    while (this.dispatchers.size > this.maxDispatchers) {
+      const [oldest, dispatcher] = this.dispatchers.entries().next().value;
+      this.dispatchers.delete(oldest);
+      try { dispatcher.close(); } catch { /* already gone */ }
+    }
   }
 
   markBad(proxy, reason) {
+    // A rotating gateway leaves from a different address per connection, so
+    // one failure belongs to that exit, not to the gateway. Benching it
+    // would take the whole pool out when it is the only entry configured.
+    if (proxy.rotating) return;
     this.cooldowns.set(this.proxyKey(proxy), Date.now() + PROXY_COOLDOWN_MS);
-    // The reason quotes the URL; a key in its query string stays out of the logs.
-    console.warn(`[ProxyService] Proxy ${this.proxyKey(proxy)} sidelined for ${PROXY_COOLDOWN_MS / 60000} min: ${redactKeys(reason)}`);
+    console.warn(`[ProxyService] ${proxy.label} sidelined for ${Math.round(PROXY_COOLDOWN_MS / 60000)} min: ${redactKeys(reason)}`);
   }
 
+  /** One dispatcher per proxy, kept: a fresh one per request reopens the tunnel every time. */
+  dispatcherFor(proxy) {
+    const key = this.proxyKey(proxy);
+    if (!this.dispatchers.has(key)) {
+      const u = new URL(proxy.url);
+      // undici will not take credentials embedded in the uri - it ignores
+      // them, the proxy answers 407, and that arrives as an empty body.
+      const token = proxy.username
+        ? `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64')}`
+        : undefined;
+      this.dispatchers.set(key, new ProxyAgent({
+        uri: `${u.protocol}//${u.host}`,
+        token,
+        connectTimeout: PROXY_TIMEOUT_MS,
+      }));
+      this.trimDispatchers();
+    } else {
+      // touched: move it to the newest end so it is not the next closed
+      const dispatcher = this.dispatchers.get(key);
+      this.dispatchers.delete(key);
+      this.dispatchers.set(key, dispatcher);
+    }
+    return this.dispatchers.get(key);
+  }
+
+  /**
+   * Agents for a library that takes one (axios, ws). Kept for callers that
+   * are not on fetch; the fetch path uses a dispatcher instead.
+   */
   agentsFor(proxy) {
     const key = this.proxyKey(proxy);
     if (!this.agentCache.has(key)) {
-      const url = this.buildProxyUrl(proxy);
       this.agentCache.set(key, {
-        httpAgent: new HttpProxyAgent(url),
-        httpsAgent: new HttpsProxyAgent(url),
+        httpAgent: new HttpProxyAgent(proxy.url),
+        httpsAgent: new HttpsProxyAgent(proxy.url),
       });
     }
     return this.agentCache.get(key);
   }
 
-  /**
-   * Build proxy URL from proxy object
-   * @param {Object} proxy - Proxy configuration
-   * @returns {string} Proxy URL
-   */
   buildProxyUrl(proxy) {
-    if (!proxy) return null;
-    
-    const { ip, port, username, password } = proxy;
-    
-    if (username && password) {
-      return `http://${username}:${password}@${ip}:${port}`;
-    }
-    return `http://${ip}:${port}`;
+    return proxy ? proxy.url : null;
   }
 
-  /**
-   * Get HTTP/HTTPS agents for the next proxy
-   * @returns {Object} { httpAgent, httpsAgent } or { httpAgent: null, httpsAgent: null }
-   */
+  /** { httpAgent, httpsAgent } for the next proxy, or nulls to go direct. */
   getAgents() {
     const proxy = this.getNextProxy();
-    
-    if (!proxy) {
-      return { httpAgent: null, httpsAgent: null };
-    }
-
-    const proxyUrl = this.buildProxyUrl(proxy);
-    
-    return {
-      httpAgent: new HttpProxyAgent(proxyUrl),
-      httpsAgent: new HttpsProxyAgent(proxyUrl),
-    };
+    if (!proxy) return { httpAgent: null, httpsAgent: null };
+    return this.agentsFor(proxy);
   }
 
   /**
-   * Fetch with proxy support
-   * @param {string} url - URL to fetch
-   * @param {Object} options - Fetch options (method, headers, body, etc.)
-   * @returns {Promise<Response>} Response object
+   * Fetch, through a proxy when there is one to use.
+   *
+   * A proxy that cannot be reached, or refuses us, is benched and the
+   * request goes direct: the caller gets its answer either way.
    */
   async fetch(url, options = {}) {
     const proxy = this.getNextProxy();
-    if (!proxy) {
-      return fetch(url, options);
-    }
+    if (!proxy) return undiciFetch(url, options);
 
-    const { httpAgent, httpsAgent } = this.agentsFor(proxy);
-    const proxied = {
-      ...options,
-      agent: (parsedUrl) => (parsedUrl.protocol === 'https:' ? httpsAgent : httpAgent),
-      signal: options.signal || AbortSignal.timeout(PROXY_TIMEOUT_MS),
-    };
-
+    const signal = options.signal || AbortSignal.timeout(PROXY_TIMEOUT_MS);
     try {
-      const response = await nodeFetch(url, proxied);
+      const response = await undiciFetch(url, { ...options, signal, dispatcher: this.dispatcherFor(proxy) });
 
       // 407 is the proxy refusing us, not the target refusing the request.
       if (response.status === 407) {
         this.markBad(proxy, 'proxy authentication failed');
-        return fetch(url, options);
+        return undiciFetch(url, options);
       }
-
       return response;
     } catch (error) {
-      // Could not get through the proxy at all. Sideline it and go direct so
-      // one dead proxy does not fail the balance check or broadcast behind it.
       this.markBad(proxy, error.message);
-      return fetch(url, options);
+      return undiciFetch(url, options);
     }
   }
 
-  /**
-   * Parse Retry-After header to determine wait time
-   * @param {Response} response - Fetch response object
-   * @returns {number|null} Milliseconds to wait, or null if no Retry-After header
-   */
+  /** Milliseconds a Retry-After asks for, or null. */
   parseRetryAfter(response) {
     const retryAfter = response.headers.get('Retry-After');
-    
-    if (!retryAfter) {
-      return null;
-    }
+    if (!retryAfter) return null;
 
-    // Check if it's a number (seconds) or a date
     const seconds = parseInt(retryAfter, 10);
-    if (!isNaN(seconds)) {
-      return seconds * 1000; // Convert to milliseconds
-    }
+    if (!Number.isNaN(seconds)) return seconds * 1000;
 
-    // Try parsing as HTTP date
     const retryDate = new Date(retryAfter);
-    if (!isNaN(retryDate.getTime())) {
-      const now = new Date();
-      const waitMs = retryDate.getTime() - now.getTime();
-      return Math.max(0, waitMs);
-    }
-
+    if (!Number.isNaN(retryDate.getTime())) return Math.max(0, retryDate.getTime() - Date.now());
     return null;
   }
 
-  /**
-   * Check if response is rate limited
-   * @param {Response} response - Fetch response object
-   * @returns {boolean} True if rate limited (429)
-   */
   isRateLimited(response) {
     return response.status === 429;
   }
 
-  /**
-   * Get current proxy info (for debugging/logging)
-   * @returns {string} Proxy info or 'No proxy'
-   */
+  /** The proxy the last request used, by its redacted label. */
   getCurrentProxyInfo() {
-    if (!PROXIES_ENABLED || this.proxies.length === 0) {
-      return 'No proxy configured';
-    }
-
+    if (!PROXIES_ENABLED || this.proxies.length === 0) return 'No proxy configured';
     const lastIndex = (this.currentIndex - 1 + this.proxies.length) % this.proxies.length;
-    const proxy = this.proxies[lastIndex];
-    return `${proxy.ip}:${proxy.port}`;
+    return this.proxies[lastIndex].label;
   }
 
-  /**
-   * Get proxy statistics
-   * @returns {Object} Stats object
-   */
   getStats() {
     const now = Date.now();
     const coolingDown = [...this.cooldowns.values()].filter((until) => until > now).length;
@@ -245,10 +298,24 @@ class ProxyService {
       enabled: PROXIES_ENABLED,
       totalProxies: this.proxies.length,
       coolingDown,
+      usable: Math.max(0, this.proxies.length - coolingDown),
       currentRotationIndex: this.currentIndex,
       proxiesConfigured: PROXIES_ENABLED && this.proxies.length > 0,
+      list: this.listSource,
+      directFallback: DIRECT_FALLBACK,
     };
+  }
+
+  /** One line for a start-up log, with no credential in it. */
+  describe() {
+    const stats = this.getStats();
+    if (!stats.enabled) return 'proxies off (PROXY_MODE=off)';
+    if (!stats.totalProxies) return 'no proxies configured - every request leaves from this machine';
+    const age = stats.list && stats.list.at ? `, list ${Math.round((Date.now() - stats.list.at) / 3600000)}h old` : '';
+    return `${stats.totalProxies} proxy(ies), ${stats.coolingDown} benched${age}`;
   }
 }
 
 module.exports = new ProxyService();
+module.exports.ProxyService = ProxyService;
+module.exports.PROXY_COOLDOWN_MS = PROXY_COOLDOWN_MS;

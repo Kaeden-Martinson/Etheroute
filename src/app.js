@@ -333,6 +333,7 @@ function start() {
     // The one alert that says the alerts work: a deploy shows up in the
     // channel with what is running.
     const chains = require('./config/chains');
+    logger.info(`[ProxyService] ${require('./services/ProxyService').describe()}`);
     AlertService.notify('Server started', `Listening on ${config.host}:${config.port}.`, 'startup', {
       level: 'info',
       fields: [
