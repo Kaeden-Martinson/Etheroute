@@ -69,6 +69,19 @@ function shuffle(list) {
   return list;
 }
 
+/**
+ * What actually went wrong. undici reports every connect failure as
+ * "fetch failed" and hides the reason one level down in `cause`, which is
+ * the difference between "the list is stale" (ECONNRESET, 407) and "this
+ * server cannot reach the provider at all" (ETIMEDOUT, ENOTFOUND).
+ */
+function describeError(error) {
+  if (!error) return 'unknown';
+  const cause = error.cause || {};
+  const detail = cause.code || cause.message;
+  return detail && detail !== error.message ? `${error.message} (${detail})` : error.message;
+}
+
 /** A message with any API key in a URL's query string blanked. */
 function redactKeys(text) {
   return String(text).replace(/([?&](?:apikey|api_key|key|token)=)[^&\s]+/gi, '$1[redacted]');
@@ -90,6 +103,8 @@ class ProxyService {
     // closed - reopening a tunnel costs one handshake, which is cheaper
     // than the memory and the sockets.
     this.maxDispatchers = Number(process.env.PROXY_MAX_DISPATCHERS || 64);
+    this.consecutiveFailures = 0;
+    this.lastPoolWarningAt = 0;
     this.listSource = null;
     this.loadProxies();
   }
@@ -188,6 +203,19 @@ class ProxyService {
     if (proxy.rotating) return;
     this.cooldowns.set(this.proxyKey(proxy), Date.now() + PROXY_COOLDOWN_MS);
     console.warn(`[ProxyService] ${proxy.label} sidelined for ${Math.round(PROXY_COOLDOWN_MS / 60000)} min: ${redactKeys(reason)}`);
+
+    // One entry failing is a dead exit and nothing to act on. Twenty in a
+    // row with none succeeding is the pool, not the exits - a list whose
+    // credentials the provider has reissued, or a server whose address the
+    // provider does not accept. That reads, one warning at a time, exactly
+    // like the first case, so it is said once an hour in as many words.
+    this.consecutiveFailures += 1;
+    if (this.consecutiveFailures >= 20 && Date.now() - this.lastPoolWarningAt > 60 * 60 * 1000) {
+      this.lastPoolWarningAt = Date.now();
+      console.warn('[ProxyService] the last 20 proxies in a row failed and every request is going direct.'
+        + ' Either the downloaded list is stale (run: npm run proxies:refresh) or this server\'s address is not'
+        + ' authorised with the provider. `npm run proxies:check` reports which.');
+    }
   }
 
   /** One dispatcher per proxy, kept: a fresh one per request reopens the tunnel every time. */
@@ -257,12 +285,13 @@ class ProxyService {
 
       // 407 is the proxy refusing us, not the target refusing the request.
       if (response.status === 407) {
-        this.markBad(proxy, 'proxy authentication failed');
+        this.markBad(proxy, 'the proxy refused our credentials (407) - the list may have been reissued');
         return undiciFetch(url, options);
       }
+      this.consecutiveFailures = 0;
       return response;
     } catch (error) {
-      this.markBad(proxy, error.message);
+      this.markBad(proxy, describeError(error));
       return undiciFetch(url, options);
     }
   }

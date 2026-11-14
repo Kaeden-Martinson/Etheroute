@@ -203,6 +203,47 @@ describe('Choosing an exit', () => {
     assert.strictEqual(empty.getNextProxy(), null);
   });
 
+  test('a whole pool failing says so, once, instead of twenty identical warnings', async () => {
+    const service = withPool(Array.from({ length: 30 }, (_, i) => `1.1.1.${i + 1}:80:u:p`));
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      for (let i = 0; i < 25; i += 1) service.markBad(service.getNextProxy(), 'fetch failed');
+      const hints = warnings.filter((line) => line.includes('going direct'));
+      assert.strictEqual(hints.length, 1, 'said once, not once per proxy');
+      assert.match(hints[0], /proxies:refresh/, 'and says what to do about it');
+
+      // a success clears it: one bad exit among many is not the pool
+      service.consecutiveFailures = 0;
+      service.lastPoolWarningAt = 0;
+      warnings.length = 0;
+      service.cooldowns.clear();
+      for (let i = 0; i < 10; i += 1) service.markBad(service.getNextProxy(), 'fetch failed');
+      assert.strictEqual(warnings.filter((l) => l.includes('going direct')).length, 0);
+    } finally {
+      console.warn = original;
+    }
+  });
+
+  test('"fetch failed" is reported with the cause undici hides underneath it', async () => {
+    const service = withPool(['1.1.1.1:80:u:p']);
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      // undici's own shape: a flat message, the reason one level down
+      const error = new TypeError('fetch failed');
+      error.cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      service.dispatcherFor = () => { throw error; };
+      await service.fetch('https://example.invalid/').catch(() => {});
+    } finally {
+      console.warn = original;
+    }
+    assert.strictEqual(warnings.length, 1);
+    assert.match(warnings[0], /fetch failed \(ECONNRESET\)/, 'ECONNRESET is the whole answer; "fetch failed" is not');
+  });
+
   test('what is logged names the exit and keeps the credential', () => {
     const service = withPool(['1.1.1.1:80:user:hunter2']);
     const warnings = [];

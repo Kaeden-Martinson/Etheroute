@@ -59,6 +59,19 @@ function readFile() {
   }
 }
 
+/**
+ * Why it failed. undici reports every connect failure as "fetch failed"
+ * and keeps the reason in `cause` - and the reason is the whole answer:
+ * 407 is credentials the provider has reissued, ECONNRESET is an exit that
+ * is gone, ETIMEDOUT from every entry is this machine not reaching the
+ * provider at all.
+ */
+function why(error) {
+  const cause = error.cause || {};
+  const detail = cause.code || cause.message;
+  return detail && detail !== error.message ? `${error.message} (${detail})` : error.message;
+}
+
 /** One request through one proxy. Resolves to { ok, exit, ms, error }. */
 async function probe(proxy) {
   const started = Date.now();
@@ -76,7 +89,7 @@ async function probe(proxy) {
     try { exit = JSON.parse(body).ip || body; } catch { /* a plain body is the address */ }
     return { ok: true, exit: String(exit).slice(0, 45), ms: Date.now() - started };
   } catch (e) {
-    return { ok: false, ms: Date.now() - started, error: e.message };
+    return { ok: false, ms: Date.now() - started, error: why(e) };
   } finally {
     try { await dispatcher.close(); } catch { /* already gone */ }
   }
@@ -189,6 +202,23 @@ async function main() {
   }
   if (exits.size === 1 && good.length > 1) {
     say('Every one came out of the same address - that is one exit behind a gateway, not a pool.');
+  }
+  if (!good.length && bad.length) {
+    // Every entry failing the same way is one fault, not many, and the
+    // error says which: credentials refused means the provider reissued
+    // them, a timeout on all of them means this machine is not getting
+    // out to the provider or its address is not on the provider's list.
+    const reasons = new Map();
+    for (const b of bad) reasons.set(b.result.error, (reasons.get(b.result.error) || 0) + 1);
+    const [top, count] = [...reasons].sort((a, b) => b[1] - a[1])[0];
+    say();
+    say(`Not one worked. ${count} of ${bad.length} failed the same way: ${top}`);
+    if (/407|credentials/i.test(top)) {
+      say('That is the provider refusing these credentials - the list has been reissued. Run --refresh.');
+    } else if (/timeout|ETIMEDOUT|ENOTFOUND|ECONNREFUSED/i.test(top)) {
+      say('That is this machine not reaching the provider: check the address is authorised with them,');
+      say('and that outbound connections to the proxy ports are not blocked here.');
+    }
   }
 
   if (!flag('--prune')) {
