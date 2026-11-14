@@ -33,6 +33,12 @@
  */
 'use strict';
 
+// The settings this reads - the download link above all - live in .env, and
+// nothing has loaded it: the server gets it through src/config/env.js, which
+// a script does not go through. Without this, --refresh on a correctly
+// configured server says PROXY_LIST_URL is not set.
+require('dotenv').config();
+
 const fs = require('fs');
 const path = require('path');
 const { fetch: undiciFetch, ProxyAgent } = require('undici');
