@@ -18,9 +18,25 @@ cloned, forked, or backed up this repository still holds the old plaintext.
 
 **Nothing below matters until this is handled:**
 
+A sweeper bot already watches those addresses and empties them within seconds
+of a deposit landing — 30 s on 2026-12-19, 4 s on 2026-11-02 — so a deposit to
+one is gone, and the dust still sitting at them cannot be rescued: the gas you
+would send to move it is taken too. Take them out of service, don't try to
+drain them.
+
 ```bash
-# 1. Generate replacement wallets and sweep every balance into them.
-#    Do this first — the old addresses are compromised, not at risk of becoming so.
+# 1. Take the compromised addresses out of service and issue replacements.
+#    Do this first — the old addresses are compromised, not at risk of
+#    becoming so. Both scripts report before they write; neither moves money
+#    or touches a stored key, and both are safe to run twice.
+node scripts/quarantine-wallets.js          # what is still active, and who it belongs to
+node scripts/quarantine-wallets.js --yes    # mark them inactive, expire open checkout sessions
+node scripts/reissue-wallets.js             # what would be replaced
+node scripts/reissue-wallets.js --yes       # new address per retired wallet, per merchant
+
+# Then tell each merchant the quarantine report named, and replace the old
+# address anywhere they have published it. There is no standing payout
+# destination to update: a withdrawal carries its recipient in the request.
 
 # 2. Rotate all 96 SideShift affiliate secrets in the SideShift dashboard.
 
