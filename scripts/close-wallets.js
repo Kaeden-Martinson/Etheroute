@@ -4,6 +4,7 @@
  *
  *   node scripts/close-wallets.js --all                 # report, change nothing
  *   node scripts/close-wallets.js --all --yes           # close every open wallet
+ *   node scripts/close-wallets.js --compromised --yes   # only the published addresses
  *   node scripts/close-wallets.js --max-usd 5 --yes     # only the ones holding little
  *   node scripts/close-wallets.js --client Logic1 --yes
  *   node scripts/close-wallets.js --chain ETH --yes
@@ -61,6 +62,13 @@ const option = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i 
 const WRITE = flag('--yes');
 const ALL = flag('--all');
 const EXPIRE_SESSIONS = flag('--expire-sessions');
+// The published-key wallets and nothing else. The reason this exists rather
+// than reaching for --all: the usual sequence is quarantine, reissue, then
+// close, and reissue has just created a fresh wallet per burned one. --all
+// at that point closes the replacements too and leaves the merchant with
+// nothing to receive into, which is the exact opposite of the intent. This
+// flag names the set that is meant, whatever order the passes run in.
+const COMPROMISED_ONLY = flag('--compromised');
 const MAX_USD = option('--max-usd') === null ? null : Number(option('--max-usd'));
 const CLIENT = option('--client');
 const CHAIN = option('--chain');
@@ -103,12 +111,14 @@ function main() {
     wallets = wallets.filter((w) => w.clientId === CLIENT || String(nameOf(w.clientId)).toLowerCase() === wanted);
   }
   if (MAX_USD !== null) wallets = wallets.filter((w) => (Number(w.balanceUSD) || 0) <= MAX_USD);
+  if (COMPROMISED_ONLY) wallets = wallets.filter((w) => isCompromised(w));
 
-  const narrowed = Boolean(ONE_ID || CHAIN || CLIENT || MAX_USD !== null);
+  const narrowed = Boolean(ONE_ID || CHAIN || CLIENT || MAX_USD !== null || COMPROMISED_ONLY);
   if (!narrowed && !ALL) {
     say('Refusing to close every wallet without --all.');
     say('');
-    say('Narrow it with --client, --chain, --max-usd or --id, or say --all to mean');
+    say('Narrow it with --compromised, --client, --chain, --max-usd or --id, or say');
+    say('--all to mean');
     say('all of them. Closing books a wallet\'s balance to the platform, so "every');
     say('wallet in the database" should be something you typed on purpose.');
     return 1;
