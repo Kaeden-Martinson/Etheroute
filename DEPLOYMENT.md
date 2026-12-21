@@ -179,6 +179,70 @@ A restore snapshots the current database to `database.pre-restore.<ts>.sqlite`
 first, so it is itself reversible. Snapshots from before the SQLite store
 (`database-<stamp>.json`) restore too.
 
+### "database disk image is malformed"
+
+SQLite reports this when a page it read does not look like a page it wrote.
+The damage is usually local — one table or one index — and the file often still
+opens and still serves most tables, so **find out how bad it is before
+restoring anything**:
+
+```bash
+npm run db:check              # the live database and every snapshot
+npm run db:check -- --live    # the live database alone
+```
+
+It opens the file read-only, runs `PRAGMA integrity_check`, and reports which
+tables still read and with how many rows, then which snapshots are sound and
+how old each is. It writes nothing and repairs nothing — exit code 1 means
+something is damaged, so a cron can gate on it.
+
+Why read-only matters: opening read-write lets SQLite replay a `-wal` log onto
+a file you have not decided to keep, which can turn a salvageable database into
+a lost one.
+
+Then, in this order:
+
+```bash
+pm2 stop etheroute-api                         # stop writing to the evidence
+cp data/database.sqlite data/database.sqlite.damaged
+cp data/database.sqlite-wal data/database.sqlite.damaged-wal   # if present
+npm run db:check              # pick a snapshot that is sound and recent
+node scripts/restore.js database-<stamp>.sqlite
+pm2 start etheroute-api
+npm run db:check -- --live    # confirm
+```
+
+Keep the damaged file. A salvage can often read more out of it than a snapshot
+holds, and the `sqlite3` CLI does that better than anything in this repo:
+
+```bash
+sudo apt install sqlite3
+sqlite3 data/database.sqlite.damaged ".recover" > /tmp/recovered.sql
+```
+
+`.recover` walks the b-trees it can still follow and emits the rows it finds,
+including from pages the normal reader gives up on. Load that into an empty
+file and compare row counts against `db:check` before deciding which copy to
+keep.
+
+**What restore guarantees.** It refuses a snapshot that is itself damaged
+rather than replacing a partly-readable database with an unreadable one; it
+keeps the current database first, as a compacted `database.pre-restore.<ts>`
+snapshot when the file is healthy, and as a raw byte copy named
+`database.damaged.<ts>` (with its `-wal`) when it is not; and the file-replacing
+path opens no connection at all, so it works on a database that will not open.
+That last point was a real gap: `restore.js` used to take its safety copy with
+`VACUUM INTO`, which throws on a corrupt file, so the tool died at line one on
+exactly the databases it exists to replace.
+
+**Causes worth ruling out**, roughly in order of likelihood here: a full disk
+(`df -h` — a failed write mid-checkpoint is the classic), two processes writing
+the same file (run **one instance only**; a script run while pm2 is up counts),
+a copy of `database.sqlite` taken by hand while the server was running, and
+failing storage (`dmesg -T | grep -i -E 'i/o error|ext4'`). WAL plus
+`synchronous=FULL` already makes a plain crash or power cut safe, so a clean
+restart is not a likely cause.
+
 ### Alerting
 
 Set `ALERT_WEBHOOK_URL` to a Slack/Discord incoming webhook (or your own

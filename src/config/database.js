@@ -16,15 +16,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
-const { config } = require('./env');
 
-const DB_DIR = config.dataDir
-  ? path.resolve(config.dataDir)
-  : path.join(__dirname, '../../data');
-const DB_FILE = path.join(DB_DIR, 'database.sqlite');
-// The store this replaced; read once, on the first start, never written.
-const LEGACY_JSON_FILE = path.join(DB_DIR, 'database.json');
-const LEGACY_BACKUP_FILE = path.join(DB_DIR, 'database.backup.json');
+// From databasePaths, which computes them without opening anything - so a
+// tool that must cope with a database that will not open can import the
+// paths alone. See the note at the top of that file.
+const {
+  DB_DIR, DB_FILE, LEGACY_JSON_FILE, LEGACY_BACKUP_FILE,
+} = require('./databasePaths');
 
 if (!fs.existsSync(DB_DIR)) {
   fs.mkdirSync(DB_DIR, { recursive: true });

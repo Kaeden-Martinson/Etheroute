@@ -19,16 +19,97 @@
 
 const fs = require('fs');
 const path = require('path');
-const { db, DB_FILE, DB_DIR } = require('../src/config/database');
+const { DatabaseSync } = require('node:sqlite');
 
-// The same folder and naming BackupService uses. (Not required from there:
-// the services pull in the logger, which takes over console.log.)
-const BACKUP_DIR = path.join(DB_DIR, 'backups');
-const SNAPSHOT = /^database-.*\.(sqlite|json)$/;
+// Paths only. Requiring src/config/database here would open the damaged
+// file and run its PRAGMAs before this script's first line, which is how
+// this tool used to die on exactly the databases it exists to replace.
+// The live connection is pulled in lazily, and only for the JSON path.
+const {
+  DB_FILE, DB_DIR, SIDECARS, BACKUP_DIR, SNAPSHOT,
+} = require('../src/config/databasePaths');
 
 function listSnapshots() {
   if (!fs.existsSync(BACKUP_DIR)) return [];
   return fs.readdirSync(BACKUP_DIR).filter((f) => SNAPSHOT.test(f)).sort();
+}
+
+/**
+ * Put the current database aside before replacing it.
+ *
+ * VACUUM INTO first, which compacts and proves the copy readable. When the
+ * current database is too damaged for that - the whole reason most restores
+ * happen - fall back to copying the bytes, log and all. A damaged copy is
+ * still worth having: a salvage can often read more out of it than the
+ * newest snapshot holds, and once it is overwritten that option is gone.
+ *
+ * Only an inability to do either stops the restore.
+ *
+ * Returns the live connection when one was opened, so the caller can decide
+ * when to close it. Closing it here looks tidy and breaks the JSON path:
+ * `require` hands back the same cached module, connection and all, so the
+ * import that follows gets a closed database and "database is not open".
+ */
+function setAside(stamp) {
+  const clean = path.join(DB_DIR, `database.pre-restore.${stamp}.sqlite`);
+  let live = null;
+  try {
+    live = require('../src/config/database').db;
+    live.snapshotTo(clean);
+    return { path: clean, how: 'snapshot', db: live };
+  } catch (error) {
+    console.log(`A clean copy could not be taken (${error.message}).`);
+    console.log('Copying the file as it stands instead, so a salvage stays possible.');
+  }
+
+  const raw = path.join(DB_DIR, `database.damaged.${stamp}.sqlite`);
+  try {
+    fs.copyFileSync(DB_FILE, raw);
+    // The log holds writes the file does not, so it goes too, under the
+    // matching name - a -wal only means anything beside its own database.
+    for (const sidecar of SIDECARS) {
+      if (fs.existsSync(sidecar)) {
+        fs.copyFileSync(sidecar, raw + sidecar.slice(sidecar.lastIndexOf('-')));
+      }
+    }
+    return { path: raw, how: 'raw copy', db: live };
+  } catch (error) {
+    console.error(`The current database could not be copied aside: ${error.message}`);
+    console.error('Refusing to replace a file that cannot be backed up first.');
+    process.exit(1);
+  }
+  return null;
+}
+
+/**
+ * Refuse to restore a snapshot that is itself damaged. Checking costs a
+ * second and the alternative is replacing a database that reads most of its
+ * tables with one that reads none.
+ */
+function verifySnapshot(file) {
+  if (file.endsWith('.json')) {
+    try { JSON.parse(fs.readFileSync(file, 'utf-8')); return; } catch (error) {
+      console.error(`${path.basename(file)} is not valid JSON: ${error.message}`);
+      process.exit(1);
+    }
+  }
+  let conn = null;
+  try {
+    conn = new DatabaseSync(file, { readOnly: true });
+    const rows = conn.prepare('PRAGMA integrity_check').all().map((r) => r.integrity_check);
+    if (!(rows.length === 1 && rows[0] === 'ok')) {
+      console.error(`${path.basename(file)} is itself damaged:`);
+      for (const line of rows.slice(0, 8)) console.error(`  ${line}`);
+      console.error('Pick another snapshot - "node scripts/db-check.js" lists which are sound.');
+      process.exit(1);
+    }
+  } catch (error) {
+    console.error(`${path.basename(file)} could not be read: ${error.message}`);
+    console.error('Pick another snapshot - "node scripts/db-check.js" lists which are sound.');
+    process.exit(1);
+  } finally {
+    try { conn?.close(); } catch { /* already gone */ }
+  }
 }
 
 function main() {
@@ -63,13 +144,19 @@ function main() {
     process.exit(1);
   }
 
+  // Checked before anything is touched: a damaged snapshot replacing a
+  // partly-readable database is a strictly worse position to be in.
+  verifySnapshot(src);
+
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const safety = path.join(DB_DIR, `database.pre-restore.${stamp}.sqlite`);
-  db.snapshotTo(safety);
-  console.log('Current database saved to', path.basename(safety));
+  const aside = setAside(stamp);
+  console.log(`Current database kept as ${path.basename(aside.path)} (${aside.how}).`);
 
   if (chosen.endsWith('.json')) {
     // A snapshot of the JSON store: import its records over what is there.
+    // This path needs a working connection - the one setAside already
+    // opened, or a fresh import if it never got that far.
+    const db = aside.db || require('../src/config/database').db;
     const data = JSON.parse(fs.readFileSync(src, 'utf-8'));
     const imported = db.replaceAll(data);
     db.close();
@@ -77,15 +164,18 @@ function main() {
   } else {
     // A SQLite snapshot replaces the file. The log and shared-memory files
     // belong to the old database and must go with it, or SQLite would
-    // replay the old log onto the restored file.
-    db.close();
-    for (const suffix of ['-wal', '-shm']) {
-      try { fs.unlinkSync(DB_FILE + suffix); } catch { /* none left, which is the usual case */ }
+    // replay the old log onto the restored file. No connection is opened
+    // here - this is the path that has to work when nothing will open - but
+    // one setAside opened is released, so the file can be replaced.
+    try { aside.db?.close(); } catch { /* already gone */ }
+    for (const sidecar of SIDECARS) {
+      try { fs.unlinkSync(sidecar); } catch { /* none left, which is the usual case */ }
     }
     fs.copyFileSync(src, DB_FILE);
     console.log('Restored', chosen, '->', path.basename(DB_FILE));
   }
   console.log('Start the server to load the restored data.');
+  console.log('Confirm with: node scripts/db-check.js --live');
 }
 
 main();
