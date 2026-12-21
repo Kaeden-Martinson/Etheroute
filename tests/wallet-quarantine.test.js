@@ -210,11 +210,17 @@ describe('scripts/reissue-wallets.js', () => {
   });
 
   test('the built-in list is the thirteen addresses from the published commits', () => {
-    const source = fs.readFileSync(path.join(ROOT, 'scripts/quarantine-wallets.js'), 'utf-8');
-    const block = source.slice(source.indexOf('const COMPROMISED'), source.indexOf('const REASON'));
-    const addresses = block.match(/'[^']{20,}'/g) || [];
+    // The list moved to src/config/compromisedAddresses so the retire pass
+    // and the reports that price what is left cannot disagree about which
+    // addresses they mean. The guarantee is unchanged; it is asserted of the
+    // list itself now rather than scraped out of this script's source.
+    const { COMPROMISED } = require('../src/config/compromisedAddresses');
+    const addresses = COMPROMISED.map(([, address]) => address);
     assert.equal(addresses.length, 13, 'thirteen wallets had their keys committed');
     assert.equal(new Set(addresses).size, 13, 'and each is listed once');
-    assert.ok(block.includes(BURNED_SOL), 'including the one the sweep was first seen on');
+    assert.ok(addresses.includes(BURNED_SOL), 'including the one the sweep was first seen on');
+
+    const source = fs.readFileSync(path.join(ROOT, 'scripts/quarantine-wallets.js'), 'utf-8');
+    assert.match(source, /require\('\.\.\/src\/config\/compromisedAddresses'\)/, 'and this script reads it');
   });
 });

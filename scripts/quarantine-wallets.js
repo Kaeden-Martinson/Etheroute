@@ -44,23 +44,10 @@ const n = (v, places = 8) => (Number.isFinite(Number(v)) ? Number(Number(v).toFi
  * recovered from the committed blobs themselves (commits e6a065a, c348d3c
  * and 72168c6) rather than typed from a report.
  */
-const COMPROMISED = [
-  ['BNB', '0x97983b4fF5A26B63b6a011977044E950aD2585Bc'],
-  ['BTC', 'bc1q6gs427s9k8ddfwslcd5vv8lycdxxj46vgdd8lr'],
-  ['BTC', 'bc1qshw69ddj08e4e0ndz4qdlfjatqmuwu9uya6h8h'],
-  ['ETH', '0x60e0ce6e763d45cFE7EF7a946464418A57fbCc14'],
-  ['ETH', '0x64e4CAB10E2501681972DA31b902C73C5dFe7C31'],
-  ['ETH', '0x83bbEb9CE8E7321371421E62A0A0dFAdE2CD1B94'],
-  ['ETH', '0x8462Dc02DCCBD5de5483BE59717E948a3250df6E'],
-  ['ETH', '0xDd1973e6A8d74C34d86319345fe19B4F279A5f8e'],
-  ['ETH', '0xc67510A24e059a6716f579594B54f2064810006C'],
-  ['LTC', 'LSxKwSdQeH9VX5tk3KBybMEEbqnFnjMy8D'],
-  ['LTC', 'LfrqNk5h8c2JFt3wqM9Vm57d8ftrRZAUad'],
-  ['SOL', '2WFCds8csSxhnAnWFWdaQtSeSPChLMZbZTUZjKMjCesd'],
-  ['SOL', '8Hd1f2kykXgNdZmY8ZdZhh3VdtHYpoRYRdfapwWqCmwt'],
-];
-
-const REASON = 'private key published in repository history';
+// The list itself lives in src/config/compromisedAddresses, so that the
+// scripts that retire these addresses and the reports that price what is
+// left at them cannot disagree about which addresses they are.
+const { COMPROMISED, REASON } = require('../src/config/compromisedAddresses');
 
 // A session in one of these states can still send a customer to the
 // address; the rest are already over.
