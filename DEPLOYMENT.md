@@ -38,7 +38,18 @@ node scripts/reissue-wallets.js --yes       # new address per retired wallet, pe
 # address anywhere they have published it. There is no standing payout
 # destination to update: a withdrawal carries its recipient in the request.
 
-# 2. Rotate all 96 SideShift affiliate secrets in the SideShift dashboard.
+# 2. Take the exposed SideShift accounts out of rotation.
+#    179 distinct affiliate secrets are reachable in history: the 96 from
+#    c348d3c, already replaced, and the 83 in data/accounts.json today.
+node scripts/retire-sideshift-accounts.js          # which are published, and what they did
+node scripts/retire-sideshift-accounts.js --yes    # mark them inactive
+pm2 restart etheroute-api                          # accounts.json is read at start-up
+
+#    Retiring all of them leaves the rotation empty, and the script refuses
+#    that unless you pass --allow-empty: getAccount() throws when nothing is
+#    active, so every SideShift quote and shift fails. Same-chain payouts and
+#    the DEX and THORChain routes keep working. Provision replacements first
+#    if SideShift payouts matter - but see the note below first.
 
 # 3. Rotate the proxy credentials with your proxy provider.
 
@@ -731,6 +742,25 @@ arrival.
 Note that SideShift's rate limits (20 quotes, 5 shifts per minute) are
 **per IP address**, not per account - see their docs. Rotating accounts does
 not raise them; only distinct egress addresses do.
+
+### Provisioning replacement accounts does not currently work
+
+`scripts/provision-accounts.js` is the only way new accounts get created, and
+it cannot do the job as written:
+
+- It reads `proxies/proxies.json`, the old per-exit file. The pool moved to the
+  Webshare backbone (`PROXY_LIST`, `PROXY_LIST_URL`, one host and many
+  usernames), so that file is absent or holds the pruned dead list.
+- It calls `fetch(url, { agent })` with an `https-proxy-agent`. Node's global
+  fetch **ignores** an `agent` option, so every account would be created from
+  the server's own address — which defeats the one thing a per-account proxy is
+  for, and from a US address SideShift refuses account creation anyway. This is
+  the same trap documented for the proxy pool: package fetch plus a package
+  dispatcher, or neither.
+
+So retiring the exposed accounts is safe to do now, but `--allow-empty` means
+SideShift stays off until the provisioning path is rewritten onto
+`ProxyService`. Nothing else routes through it.
 
 ### SideShift and US addresses
 

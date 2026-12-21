@@ -146,8 +146,9 @@ describe('What the guard must not fire on', () => {
     quiet({ 'spec.js': "const r = { webhookSecret: 'Zm9vYmFyX3NlY3JldF9leGFtcGxlXzMyX2J5dGVz' };\n" });
   });
 
-  test('a line the author marked as reviewed', () => {
+  test('a line the author marked as reviewed, on the line or the one above', () => {
     quiet({ 'c.json': `{"privateKey":"${HEX64}"} // secrets-check: allow\n` });
+    quiet({ 'd.js': `// a fixture. secrets-check: allow\nconst k = '${HEX64}';\n` });
   });
 
   test('a minified or vendored bundle', () => {
@@ -165,6 +166,9 @@ describe('Wired in', () => {
     const hook = fs.readFileSync(path.join(ROOT, '.githooks/pre-commit'), 'utf-8');
     assert.match(hook, /node scripts\/check-secrets\.js/);
     assert.match(hook, /--no-verify/, 'a guard with no stated way past it gets worked around silently');
+
+    const checker = fs.readFileSync(CHECKER, 'utf-8');
+    assert.match(checker, /on that line or the one above it/, 'the escape hatch says where it goes');
 
     const pkg = require('../package.json');
     assert.equal(pkg.scripts['secrets:check'], 'node scripts/check-secrets.js --tree');

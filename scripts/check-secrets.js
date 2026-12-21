@@ -180,7 +180,11 @@ const RULES = [
   },
 ];
 
-/** A line the author has marked as a deliberate, reviewed exception. */
+/**
+ * A deliberate, reviewed exception. Accepted on the line itself or on the
+ * line above it, because a marker that only works in one of those places is
+ * a marker people give up on and reach for --no-verify instead.
+ */
 const ALLOWED = /secrets-check:\s*allow/i;
 
 const git = (...a) => execFileSync('git', a, { encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 });
@@ -238,8 +242,9 @@ function main() {
     const text = contents(file);
     if (text === null || text.includes('\u0000')) continue;
 
-    text.split(/\r?\n/).forEach((line, i) => {
-      if (ALLOWED.test(line)) return;
+    const lines = text.split(/\r?\n/);
+    lines.forEach((line, i) => {
+      if (ALLOWED.test(line) || (i > 0 && ALLOWED.test(lines[i - 1]))) return;
       for (const rule of RULES) {
         const hit = rule.find(line, unix);
         if (hit) { findings.push({ file: unix, line: i + 1, rule: rule.name, hit }); break; }
@@ -274,7 +279,7 @@ function main() {
     for (const f of findings) say(`  ${f.file}:${f.line}\n      ${f.rule}\n      ${f.hit}`);
     say('');
     say('  If one of these is a fixture and genuinely carries nothing, put');
-    say('  "secrets-check: allow" in a comment on that line.');
+    say('  "secrets-check: allow" in a comment on that line or the one above it.');
     say('');
   }
 
