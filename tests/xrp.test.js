@@ -11,6 +11,11 @@ process.env.KEY_ENCRYPTION_KEY = process.env.KEY_ENCRYPTION_KEY || 'test-key-enc
 process.env.DATA_DIR = process.env.DATA_DIR || require('node:fs').mkdtempSync(
   require('node:path').join(require('node:os').tmpdir(), 'etheroute-test-')
 );
+// A proxies/ of this run's own, so requiring ProxyService neither reads nor
+// writes the machine's real pool. See tests/proxies.test.js.
+process.env.PROXY_DIR = process.env.PROXY_DIR || require('node:fs').mkdtempSync(
+  require('node:path').join(require('node:os').tmpdir(), 'etheroute-proxies-')
+);
 
 const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert');

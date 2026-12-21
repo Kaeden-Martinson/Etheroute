@@ -51,7 +51,7 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const option = (name, fallback) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : fallback; };
 
-const FILE = path.join(__dirname, '../proxies/proxies.json');
+const FILE = path.join(ProxyListService.DIR, 'proxies.json');
 // What the check asks for: a page that answers with the caller's address.
 const PROBE = process.env.PROXY_PROBE_URL || 'https://api.ipify.org?format=json';
 const TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 15000);

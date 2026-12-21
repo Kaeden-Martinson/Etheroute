@@ -173,7 +173,9 @@ class ProxyService {
 
   /** The entries written down by hand. Any notation; the old object shape included. */
   readFile() {
-    const file = path.join(__dirname, '../../proxies/proxies.json');
+    // ProxyListService.DIR, not a path of its own, so PROXY_DIR moves both
+    // this and the cache together
+    const file = path.join(ProxyListService.DIR, 'proxies.json');
     try {
       if (!fs.existsSync(file)) return [];
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));

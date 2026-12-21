@@ -12,6 +12,11 @@ process.env.KEY_ENCRYPTION_KEY = process.env.KEY_ENCRYPTION_KEY || 'test-key-enc
 process.env.DATA_DIR = process.env.DATA_DIR || require('node:fs').mkdtempSync(
   require('node:path').join(require('node:os').tmpdir(), 'etheroute-test-')
 );
+// A proxies/ of this run's own, so requiring ProxyService neither reads nor
+// writes the machine's real pool. See tests/proxies.test.js.
+process.env.PROXY_DIR = process.env.PROXY_DIR || require('node:fs').mkdtempSync(
+  require('node:path').join(require('node:os').tmpdir(), 'etheroute-proxies-')
+);
 
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -216,9 +221,15 @@ describe('Resolving an account to an exit', () => {
 });
 
 describe('The script', () => {
+  // A pool handed to the child, not whatever this machine happens to hold:
+  // PROXY_DIR puts the real proxies/ out of reach (see the top of this
+  // file), and a run must not depend on a list being downloaded here.
+  const POOL = ['10.0.0.1:8080:u1:p', '10.0.0.2:8080:u2:p', '10.0.0.3:8080:u3:p'].join(',');
+
   const run = (...args) => {
+    const env = { ...process.env, PROXY_MODE: 'on', PROXY_LIST: POOL, PROXY_LIST_URL: '' };
     try {
-      return { code: 0, out: execFileSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf-8', timeout: 120000, env: { ...process.env } }) };
+      return { code: 0, out: execFileSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf-8', timeout: 120000, env }) };
     } catch (error) {
       return { code: error.status, out: `${error.stdout || ''}${error.stderr || ''}` };
     }
@@ -247,7 +258,9 @@ describe('The script', () => {
     assert.match(out, /Nothing was created/);
     // A label is an endpoint and a digest - never a username or a password.
     const labels = out.split(/\r?\n/).filter((l) => /^ {2}\S+:\d+ #[0-9a-f]{6}$/.test(l));
-    assert.ok(labels.length >= 1, `expected labelled exits, got:\n${out}`);
+    assert.equal(labels.length, 2, `two exits asked for, two named:\n${out}`);
+    for (const label of labels) assert.match(label, /^ {2}10\.0\.0\.\d:8080 #[0-9a-f]{6}$/, 'the pool handed in, not the machine\'s');
+    assert.ok(!/u1|u2|u3/.test(out), 'no username in the output');
     assert.ok(!/:\/\/[^/\s]*:[^/\s]*@/.test(out), 'no credential-bearing URL in the output');
   });
 

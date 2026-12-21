@@ -24,12 +24,16 @@
  * Nothing here throws into a caller's start-up. A list that will not
  * download leaves the cached one in place, and no cache leaves the pool
  * empty - which the service handles by going direct.
+ *
+ * PROXY_DIR moves the whole directory - the cache and the hand-written
+ * proxies.json both - which is how a test run gets a pool of its own
+ * instead of writing over the machine's real list. Same idea as DATA_DIR.
  */
 
 const fs = require('fs');
 const path = require('path');
 
-const DIR = path.join(__dirname, '../../proxies');
+const DIR = path.resolve(process.env.PROXY_DIR || path.join(__dirname, '../../proxies'));
 const CACHE = path.join(DIR, 'proxy-list.cache.json');
 
 /** How old a cached list may be before the next use refreshes it. */

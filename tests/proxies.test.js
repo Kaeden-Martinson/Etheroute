@@ -15,6 +15,14 @@ process.env.KEY_ENCRYPTION_KEY = process.env.KEY_ENCRYPTION_KEY || 'test-key-enc
 process.env.DATA_DIR = process.env.DATA_DIR || require('node:fs').mkdtempSync(
   require('node:path').join(require('node:os').tmpdir(), 'etheroute-test-')
 );
+// A proxies/ of this run's own, set before ProxyListService is required so
+// it resolves DIR to the temp one. Without this the tests wrote the
+// machine's real proxy-list cache and put it back afterwards, which cost a
+// concurrent run an EPERM on the rename and, if a run died mid-test, the
+// machine its list. Nothing here reads the real pool.
+process.env.PROXY_DIR = require('node:fs').mkdtempSync(
+  require('node:path').join(require('node:os').tmpdir(), 'etheroute-proxies-')
+);
 
 const { test, describe } = require('node:test');
 const assert = require('node:assert');
@@ -95,22 +103,23 @@ describe('The downloaded list', () => {
     assert.deepStrictEqual(ProxyListService.parse(''), []);
   });
 
-  // The cache is one file beside the project, and a refresh replaces it.
-  // The pool on this machine is real, so it is set aside for the length of
-  // these tests and put back afterwards - a test run must not cost the
-  // machine its list.
-  const guard = (body) => {
-    const had = fs.existsSync(ProxyListService.CACHE) ? fs.readFileSync(ProxyListService.CACHE) : null;
-    const restore = () => {
-      if (had) fs.writeFileSync(ProxyListService.CACHE, had);
-      else try { fs.unlinkSync(ProxyListService.CACHE); } catch { /* never existed */ }
-    };
-    return { restore, had };
+  // The cache is one file in PROXY_DIR, and a refresh replaces it. That
+  // directory is this run's own temp one (set at the top of the file), so
+  // these tests write a cache freely; each clears it first so it starts
+  // from a known state whatever ran before.
+  const clearCache = () => {
+    try { fs.unlinkSync(ProxyListService.CACHE); } catch { /* never existed */ }
   };
 
+  test('the cache under test is not the machine\'s own', () => {
+    assert.strictEqual(ProxyListService.DIR, path.resolve(process.env.PROXY_DIR));
+    assert.notStrictEqual(ProxyListService.DIR, path.join(__dirname, '..', 'proxies'));
+    assert.ok(ProxyListService.CACHE.startsWith(ProxyListService.DIR), ProxyListService.CACHE);
+  });
+
   test('a download that fails leaves the cached list in place rather than the pool empty', async () => {
-    const { restore } = guard();
-    try {
+    clearCache();
+    {
       const ok = async () => ({ ok: true, text: async () => '1.2.3.4:8080:u:p\n5.6.7.8:9090:u:p' });
       const fresh = await ProxyListService.entries({ url: 'https://example.invalid/list', fetchImpl: ok, force: true });
       assert.strictEqual(fresh.source, 'downloaded');
@@ -131,14 +140,12 @@ describe('The downloaded list', () => {
 
       // none of the three failures replaced what was cached
       assert.strictEqual(ProxyListService.cached().entries.length, 2);
-    } finally {
-      restore();
     }
   });
 
   test('a fresh cache is not downloaded again; a stale one is', async () => {
-    const { restore } = guard();
-    try {
+    clearCache();
+    {
       let downloads = 0;
       const counting = async () => { downloads += 1; return { ok: true, text: async () => '1.2.3.4:8080:u:p' }; };
       await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: counting, force: true });
@@ -147,14 +154,16 @@ describe('The downloaded list', () => {
       assert.strictEqual(downloads, before, 'fresh: left alone');
       await ProxyListService.entries({ url: 'https://x.invalid', fetchImpl: counting, now: Date.now() + ProxyListService.MAX_AGE_MS + 1000 });
       assert.strictEqual(downloads, before + 1, 'stale: downloaded again');
-    } finally {
-      restore();
     }
   });
 
   test('with no list configured it says so rather than pretending to have one', async () => {
+    clearCache();
+    // exact, not one-of-two: with the cache isolated there is no longer a
+    // machine-dependent answer to allow for
     const got = await ProxyListService.entries({});
-    assert.ok(['cached', 'no list configured'].includes(got.source), got.source);
+    assert.strictEqual(got.source, 'no list configured');
+    assert.deepStrictEqual(got.entries, []);
   });
 });
 
