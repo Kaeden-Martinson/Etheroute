@@ -6,6 +6,7 @@
  *   node scripts/db-check.js --live       # the live database alone (fast)
  *   node scripts/db-check.js --file <path>
  *   node scripts/db-check.js --quick      # quick_check instead of integrity_check
+ *   node scripts/db-check.js --keys       # can this box still decrypt its wallets?
  *
  * Run this first when the log says "database disk image is malformed". It
  * answers the three questions a restore decision turns on: is the live file
@@ -42,6 +43,7 @@ const flag = (name) => args.includes(name);
 const option = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 
 const LIVE_ONLY = flag('--live');
+const KEYS = flag('--keys');
 const QUICK = flag('--quick');
 const ONE_FILE = option('--file');
 
@@ -241,6 +243,77 @@ function reportSnapshots() {
   return { sound, damaged };
 }
 
+/**
+ * Can the keys in this database still be opened by this box?
+ *
+ * A sound file proves the bytes are intact, not that they are usable. Wallet
+ * keys are sealed under KEY_ENCRYPTION_KEY from the environment, so a
+ * database restored from elsewhere, or a .env replaced, leaves a database
+ * that passes every integrity check and cannot sign a single payout. There
+ * is no error until someone tries to get paid, which is the worst moment to
+ * find out.
+ *
+ * Decrypts and throws the plaintext away - counts only, never a key, never a
+ * fragment of one, not even in an error.
+ */
+function reportKeys() {
+  say('');
+  say('Wallet keys:');
+  let db;
+  let KeyVault;
+  try {
+    ({ db } = require('../src/config/database'));
+    KeyVault = require('../src/services/crypto/KeyVault');
+  } catch (error) {
+    say(`  could not be checked: ${error.message}`);
+    return 1;
+  }
+
+  const wallets = db.getAll('wallets');
+  const live = wallets.filter((w) => w.isActive !== false && !w.closedAt);
+  let sealed = 0;
+  let plaintext = 0;
+  let opened = 0;
+  const failed = [];
+
+  for (const wallet of live) {
+    const stored = wallet.privateKey;
+    if (!stored) continue;
+    if (!String(stored).startsWith('enc.v1.')) { plaintext += 1; continue; }
+    sealed += 1;
+    try {
+      const key = KeyVault.decrypt(stored);
+      if (key && String(key).length > 0) opened += 1;
+      else failed.push({ wallet, why: 'decrypted to nothing' });
+    } catch (error) {
+      // The message names the cause, not the value.
+      failed.push({ wallet, why: error.message });
+    }
+  }
+
+  say(`  ${live.length} active wallet(s): ${sealed} sealed, ${plaintext} stored in the clear`);
+  if (sealed) say(`  ${opened}/${sealed} opened with this box's KEY_ENCRYPTION_KEY`);
+  if (plaintext) {
+    say(`  ${plaintext} wallet(s) hold an unencrypted key - run the migration to seal them`);
+  }
+  if (failed.length) {
+    say('');
+    say(`  ${failed.length} wallet(s) CANNOT BE OPENED:`);
+    for (const { wallet, why } of failed.slice(0, 10)) {
+      say(`    ${String(wallet.chain || '?').padEnd(5)} ${String(wallet.address || '?').slice(0, 16)}...  ${why}`);
+    }
+    say('');
+    say('  These cannot sign a payout. Either KEY_ENCRYPTION_KEY is not the one');
+    say('  these records were written with - a restored database and a replaced');
+    say('  .env are the usual way that happens - or the records were altered.');
+    say('  Do not re-encrypt them: restore the matching .env, or the database it');
+    say('  belongs to. Re-sealing with the wrong key makes the loss permanent.');
+    return 1;
+  }
+  if (sealed) say('  Every active wallet can be opened on this box.');
+  return 0;
+}
+
 function main() {
   if (ONE_FILE) {
     const r = inspect(path.resolve(ONE_FILE));
@@ -254,9 +327,16 @@ function main() {
   let snaps = { sound: [], damaged: [] };
   if (!LIVE_ONLY) snaps = reportSnapshots();
 
+  let keyTrouble = 0;
+  if (KEYS) {
+    if (live.damaged) say('\nWallet keys: not checked - the database is damaged.');
+    else keyTrouble = reportKeys();
+  }
+
   say('');
   if (!live.damaged && !live.empty && live.exists) {
-    say('The live database is sound.');
+    say(keyTrouble ? 'The file is sound, but its keys cannot be opened here.' : 'The live database is sound.');
+    if (keyTrouble) return 1;
     if (snaps.damaged.length) {
       say(`${snaps.damaged.length} snapshot(s) are damaged or empty - delete them, so that`);
       say('"restore the latest" cannot pick one.');

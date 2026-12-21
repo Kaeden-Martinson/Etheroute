@@ -296,6 +296,100 @@ describe('An empty snapshot', () => {
   });
 });
 
+describe('Whether the keys still open', () => {
+  // A sound file proves the bytes are intact, not that they are usable.
+  // Wallet keys are sealed under KEY_ENCRYPTION_KEY from the environment, so
+  // a database restored from elsewhere - or a replaced .env - passes every
+  // integrity check and cannot sign a payout. Nothing says so until someone
+  // tries to get paid.
+  const ORIGINAL = 'original-master-key-32-characters-min';
+  const OTHER = 'a-different-master-key-32-chars-min!';
+
+  function sealedStore(masterKey) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'etheroute-keys-'));
+    execFileSync(process.execPath, ['-e', `
+      const { db } = require(${JSON.stringify(path.join(ROOT, 'src/config/database'))});
+      const KeyVault = require(${JSON.stringify(path.join(ROOT, 'src/services/crypto/KeyVault'))});
+      db.create('users', { id: 'u1', username: 'm' });
+      for (const c of ['ETH', 'BTC', 'SOL']) {
+        db.create('wallets', {
+          id: 'w-' + c, clientId: 'u1', chain: c, address: 'addr-' + c, isActive: true,
+          privateKey: KeyVault.encrypt('pretend-key-' + c),
+          seedPhrase: KeyVault.encrypt('word1 word2 word3'),
+        });
+      }
+      db.close();
+    `], { cwd: ROOT, env: { ...process.env, DATA_DIR: dir, KEY_ENCRYPTION_KEY: masterKey }, stdio: 'ignore' });
+    return dir;
+  }
+
+  const checkKeys = (dir, masterKey) => {
+    try {
+      return {
+        code: 0,
+        out: execFileSync(process.execPath, [CHECK, '--live', '--keys'], {
+          cwd: ROOT, encoding: 'utf-8', timeout: 120000,
+          env: { ...process.env, DATA_DIR: dir, KEY_ENCRYPTION_KEY: masterKey },
+        }),
+      };
+    } catch (error) {
+      return { code: error.status, out: `${error.stdout || ''}${error.stderr || ''}` };
+    }
+  };
+
+  test('the matching key opens every wallet', () => {
+    const dir = sealedStore(ORIGINAL);
+    const { code, out } = checkKeys(dir, ORIGINAL);
+    assert.equal(code, 0);
+    assert.match(out, /3\/3 opened/);
+    assert.match(out, /Every active wallet can be opened/);
+  });
+
+  test('a replaced KEY_ENCRYPTION_KEY is caught here, not at the first payout', () => {
+    const dir = sealedStore(ORIGINAL);
+    const { code, out } = checkKeys(dir, OTHER);
+    assert.equal(code, 1, 'a database that cannot sign is not a pass');
+    assert.match(out, /0\/3 opened/);
+    assert.match(out, /CANNOT BE OPENED/);
+    assert.match(out, /KEY_ENCRYPTION_KEY may have changed/);
+    assert.match(out, /The file is sound, but its keys cannot be opened here/);
+    // The advice matters as much as the finding: re-sealing with the wrong
+    // key is the one action that makes the loss permanent.
+    assert.match(out, /Re-sealing with the wrong key makes the loss permanent/);
+  });
+
+  test('it never prints a key, or a fragment of one, even when it fails', () => {
+    const dir = sealedStore(ORIGINAL);
+    for (const key of [ORIGINAL, OTHER]) {
+      const { out } = checkKeys(dir, key);
+      assert.ok(!/pretend-key/.test(out), 'no plaintext private key');
+      assert.ok(!/word1|word2|word3/.test(out), 'no seed phrase');
+      assert.ok(!out.includes(key), 'and not the master key either');
+    }
+  });
+
+  test('it is not run against a damaged database, where it would prove nothing', () => {
+    const dir = sealedStore(ORIGINAL);
+    damage(path.join(dir, 'database.sqlite'));
+    const { out } = checkKeys(dir, ORIGINAL);
+    assert.match(out, /not checked - the database is damaged/);
+  });
+
+  test('a wallet still holding a cleartext key is reported as such', () => {
+    const dir = sealedStore(ORIGINAL);
+    execFileSync(process.execPath, ['-e', `
+      const { db } = require(${JSON.stringify(path.join(ROOT, 'src/config/database'))});
+      db.update('wallets', 'w-ETH', { privateKey: 'not-sealed-at-all' });
+      db.close();
+    `], { cwd: ROOT, env: { ...process.env, DATA_DIR: dir, KEY_ENCRYPTION_KEY: ORIGINAL }, stdio: 'ignore' });
+
+    const { out } = checkKeys(dir, ORIGINAL);
+    assert.match(out, /1 stored in the clear/);
+    assert.match(out, /run the migration to seal them/);
+    assert.ok(!/not-sealed-at-all/.test(out), 'and the key itself is still not printed');
+  });
+});
+
 describe('Wired so it cannot regress', () => {
   test('neither tool opens the store just to find out where it is', () => {
     // The bug itself: requiring src/config/database runs `new DatabaseSync`

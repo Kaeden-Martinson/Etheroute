@@ -235,6 +235,21 @@ That last point was a real gap: `restore.js` used to take its safety copy with
 `VACUUM INTO`, which throws on a corrupt file, so the tool died at line one on
 exactly the databases it exists to replace.
 
+**A sound file is not a usable one.** Wallet keys are sealed under
+`KEY_ENCRYPTION_KEY` from the environment, so a database restored from another
+box - or a `.env` replaced - passes every integrity check and still cannot sign
+a payout. Nothing reports it until someone tries to get paid:
+
+```bash
+npm run db:check -- --live --keys
+```
+
+It decrypts each active wallet's key and throws the plaintext away, reporting
+counts only - never a key, not even in an error. Exit 1 if any cannot be
+opened. **Do not re-encrypt a wallet that fails**: restore the matching `.env`,
+or the database that `.env` belongs to. Re-sealing with the wrong key makes the
+loss permanent. Run it after every restore, and after any move between boxes.
+
 **A 0-byte snapshot is not a snapshot.** SQLite reads an empty file as a
 valid, empty database: it opens and `integrity_check` says `ok`. `VACUUM INTO`
 creates its destination before it writes, so a snapshot that fails - a damaged
