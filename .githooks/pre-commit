@@ -1,0 +1,13 @@
+#!/bin/sh
+#
+# Refuse a commit that carries key material. See scripts/check-secrets.js for
+# why this exists: data/database.json went to a public repository with
+# thirteen wallets' plaintext private keys, and .gitignore did not stop it
+# because the file was already tracked.
+#
+# Installed by "npm run hooks:install" (and by npm install, via prepare),
+# which points core.hooksPath at this directory.
+#
+# To commit anyway - and you should be sure - use: git commit --no-verify
+
+exec node scripts/check-secrets.js

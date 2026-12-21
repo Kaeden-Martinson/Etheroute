@@ -52,6 +52,31 @@ git push origin --force --tags
 Every collaborator must re-clone after the force-push. Old clones still contain
 the secrets.
 
+**How it happened, so it does not happen twice.** Commit `72168c6` added
+`data/` to `.gitignore` *and* committed another 65,512 lines of
+`data/database.json` in the same commit. `.gitignore` has no effect on a file
+git already tracks, so the rule read like a fix and did nothing. Removing the
+file from HEAD the next day (`cc5e3aa`) did not remove it from history either —
+the blobs are still reachable with `git show`, which is how the thirteen
+addresses were recovered to build the quarantine list.
+
+A pre-commit guard now blocks that path. It does not consult `.gitignore`; it
+reads what is actually staged:
+
+```bash
+npm run hooks:install     # points core.hooksPath at .githooks (npm install does this too)
+npm run secrets:check     # the same scan over every tracked file, as CI runs it
+```
+
+It refuses any staged path under `data/` or `proxies/` (documentation aside) and
+any real `.env`, and it scans staged content for private keys, BIP39 mnemonics,
+credentials inside URLs and PEM key blocks. The content rules are tuned against
+this codebase — event topics, the `abandon … about` test vector, placeholder
+fixtures and template-built proxy URLs do not trip them. A fixture that trips it
+anyway can be marked with `secrets-check: allow` on the line; a commit that must
+go through regardless needs `git commit --no-verify`. CI runs the same scan, so
+a bypassed hook still gets caught.
+
 ### 2. Rotate every API key
 
 Existing keys were generated with `Math.random()`, which is predictable. The

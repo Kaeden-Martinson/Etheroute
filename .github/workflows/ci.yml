@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Scan for key material
+        run: npm run secrets:check
+
       - name: Run tests
         run: npm test
         env:
