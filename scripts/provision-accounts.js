@@ -1,197 +1,259 @@
+#!/usr/bin/env node
 /**
- * provision-accounts.js
+ * Create SideShift affiliate accounts, one per exit in the proxy pool.
  *
- * Automatically creates Sideshift accounts via POST /api/v2/create-account,
- * routing each request through the corresponding proxy from proxies/proxies.json,
- * then registers the result in data/accounts.json via SideshiftAccountService.
+ *   node scripts/provision-accounts.js --status      # the roster
+ *   node scripts/provision-accounts.js --count 5     # create five
+ *   node scripts/provision-accounts.js --count 5 --dry-run
+ *   node scripts/provision-accounts.js --count 5 --delay 20000
  *
- * Rate: 3 account creations per minute (20 s gap between each request).
+ * Why an account needs its own exit: SideShift's rate limits are per IP, not
+ * per account (DEPLOYMENT.md), and it refuses quotes and shifts from US
+ * addresses. So an account is only worth having if it reaches SideShift from
+ * an address of its own. An account created from the server's own address is
+ * worth nothing, and this script would rather create none than create those.
  *
- * Usage:
- *   node scripts/provision-accounts.js              # provision unprovisioned proxies
- *   node scripts/provision-accounts.js --count 5    # create 5 accounts on available proxies (round-robin)
- *   node scripts/provision-accounts.js --force      # re-provision proxies that already have an account
- *   node scripts/provision-accounts.js --status     # print current account roster and exit
+ * Two things this gets right that the version before it did not:
+ *
+ *   - Exits come from ProxyService - the environment, proxies/proxies.json
+ *     and the provider's downloaded list, de-duplicated by exit. The old
+ *     version read proxies/proxies.json alone, in a per-exit shape the
+ *     backbone pool replaced, so on a current deploy it found no proxies at
+ *     all.
+ *
+ *   - The request goes through undici's fetch with a dispatcher. The old
+ *     version passed an `agent` to the global fetch, which IGNORES it in
+ *     silence: every account was created from the server's own address, which
+ *     is the one thing the per-account proxy exists to prevent.
+ *
+ * And it does not fall back to a direct request. ProxyService.fetch goes
+ * direct when a proxy fails, which is right for reading a price and wrong
+ * here: a direct create either fails (from a US address) or quietly makes a
+ * worthless account. A failed exit is skipped and reported instead.
+ *
+ * The account's record stores the exit's pool key, not its URL, so no proxy
+ * password is written to disk.
  */
-
 'use strict';
 
-const path = require('path');
-const fs = require('fs');
-const { HttpsProxyAgent } = require('https-proxy-agent');
-// node's own fetch: nothing here needs an agent, and node-fetch was never a declared dependency
+require('dotenv').config();
 
+const { fetch: undiciFetch } = require('undici');
+const ProxyService = require('../src/services/ProxyService');
 const sideshiftAccountService = require('../src/services/SideshiftAccountService');
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const say = (line = '') => process.stdout.write(`${line}\n`);
 
 const args = process.argv.slice(2);
-const FORCE = args.includes('--force');
-const STATUS_ONLY = args.includes('--status');
+const flag = (name) => args.includes(name);
+const option = (name, fallback = null) => {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
+};
 
-const countArg = args.indexOf('--count');
-const EXPLICIT_COUNT = countArg !== -1 ? parseInt(args[countArg + 1], 10) : null;
+const STATUS_ONLY = flag('--status');
+const DRY_RUN = flag('--dry-run');
+const FORCE = flag('--force');
+const COUNT = option('--count') === null ? null : Number(option('--count'));
 
-const RATE_DELAY_MS = 250; // 4 per second = 250 ms between requests
+// SideShift does not publish a create-account rate. The figure this script
+// has always claimed is 3/min, so that is the default; --delay overrides it.
+const DELAY_MS = Number(option('--delay', 20000));
+const TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 20000);
 
-function buildProxyUrl({ username, password, ip, port }) {
-  return `http://${username}:${password}@${ip}:${port}`;
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function printTable(rows) {
-  if (!rows.length) { console.log('  (none)'); return; }
+function table(rows) {
+  if (!rows.length) { say('  (none)'); return; }
   const headers = Object.keys(rows[0]);
-  const widths = headers.map(h => Math.max(h.length, ...rows.map(r => String(r[h] ?? '').length)));
-  const line = widths.map(w => '-'.repeat(w + 2)).join('+');
-  const fmt = row => headers.map((h, i) => ` ${String(row[h] ?? '').padEnd(widths[i])} `).join('|');
-  console.log(line);
-  console.log(fmt(Object.fromEntries(headers.map(h => [h, h]))));
-  console.log(line);
-  rows.forEach(r => console.log(fmt(r)));
-  console.log(line);
+  const width = headers.map((h) => Math.max(h.length, ...rows.map((r) => String(r[h] ?? '').length)));
+  const rule = width.map((w) => '-'.repeat(w + 2)).join('+');
+  const line = (row) => headers.map((h, i) => ` ${String(row[h] ?? '').padEnd(width[i])} `).join('|');
+  say(rule);
+  say(line(Object.fromEntries(headers.map((h) => [h, h]))));
+  say(rule);
+  rows.forEach((r) => say(line(r)));
+  say(rule);
 }
 
-async function createSideshiftAccount(proxyUrl) {
-  const agent = new HttpsProxyAgent(proxyUrl);
-  const response = await fetch('https://sideshift.ai/api/v2/create-account', {
+function printStatus() {
+  const status = sideshiftAccountService.getStatus();
+  if (!status.length) {
+    say('No accounts in data/accounts.json.');
+    return;
+  }
+  say('');
+  say(`${status.length} account(s), ${status.filter((s) => s.active !== false).length} active:`);
+  say('');
+  table(status.map((s) => ({
+    id: s.id,
+    active: s.active === false ? 'no' : 'yes',
+    // Never the URL; the pool's label names the endpoint and a digest.
+    exit: s.proxy || 'direct',
+    requests: s.requestCount,
+    lastUsed: s.lastUsed ? s.lastUsed.replace('T', ' ').slice(0, 19) : 'never',
+  })));
+}
+
+/**
+ * Create one account, leaving through `proxy`. Throws rather than falling
+ * back: an account made from the wrong address is worse than no account.
+ */
+async function createAccount(proxy) {
+  const response = await undiciFetch('https://sideshift.ai/api/v2/create-account', {
     method: 'POST',
-    agent,
     headers: { Accept: 'application/json' },
+    dispatcher: ProxyService.dispatcherFor(proxy),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
 
+  if (response.status === 407) {
+    throw new Error('the proxy refused our credentials (407) - the list may have been reissued');
+  }
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`HTTP ${response.status}: ${text}`);
+    const body = (await response.text()).slice(0, 200);
+    throw new Error(`HTTP ${response.status}: ${body}`);
   }
 
   const data = await response.json();
-
-  // Response shape: { id: "YQMi62XMb", secret: "2d880aab..." }
   if (!data.id || !data.secret) {
-    throw new Error(`Unexpected response shape: ${JSON.stringify(data)}`);
+    throw new Error(`unexpected response shape: ${JSON.stringify(data).slice(0, 120)}`);
   }
-
   return { affiliateId: data.id, secret: data.secret };
 }
 
-// ---------------------------------------------------------------------------
-// --status mode
-// ---------------------------------------------------------------------------
-
-if (STATUS_ONLY) {
-  const status = sideshiftAccountService.getStatus();
-  if (!status.length) {
-    console.log('No accounts configured in data/accounts.json');
-    process.exit(0);
+/** The address an exit actually leaves from, or null if it cannot be read. */
+async function egressOf(proxy) {
+  try {
+    const response = await undiciFetch('https://api.ipify.org?format=json', {
+      dispatcher: ProxyService.dispatcherFor(proxy),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return (await response.json()).ip || null;
+  } catch {
+    return null;
   }
-  console.log('\nCurrent Sideshift account status:\n');
-  printTable(status.map(s => ({
-    id: s.id,
-    active: s.active,
-    proxy: s.proxyUrl.replace(/\/\/.+@/, '//***@'),
-    totalRequests: s.requestCount,
-    quotesInWindow: s.windowUsage.quotes,
-    shiftsInWindow: s.windowUsage.shifts,
-    lastUsed: s.lastUsed ?? 'never',
-  })));
-  process.exit(0);
 }
 
-// ---------------------------------------------------------------------------
-// Main provisioning flow
-// ---------------------------------------------------------------------------
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
-  const proxiesFile = path.join(__dirname, '../proxies/proxies.json');
-  if (!fs.existsSync(proxiesFile)) {
-    console.error('proxies/proxies.json not found — nothing to provision.');
-    process.exit(1);
+  if (STATUS_ONLY) {
+    printStatus();
+    return 0;
   }
 
-  const proxies = JSON.parse(fs.readFileSync(proxiesFile, 'utf-8'));
-  if (!proxies.length) {
-    console.log('No proxies found in proxies/proxies.json.');
-    process.exit(0);
+  const pool = ProxyService.proxies;
+  say('');
+  say(`Proxy pool: ${ProxyService.describe()}`);
+
+  // PROXY_MODE=off means every request in the app goes direct. Honour it
+  // here too: reaching past it with a dispatcher of our own would create
+  // accounts the running server could never use from the same address.
+  if (!ProxyService.getStats().enabled) {
+    say('');
+    say('No exits in the pool: proxies are switched off (PROXY_MODE=off), so every');
+    say('request leaves from this machine and an account created now would be tied');
+    say('to the server\'s own address. Turn proxies on first.');
+    return 1;
   }
 
-  // Build list of (proxyUrl, index) pairs to work through
-  let queue;
-
-  if (EXPLICIT_COUNT !== null) {
-    // --count N: round-robin across all proxies for N total accounts
-    if (isNaN(EXPLICIT_COUNT) || EXPLICIT_COUNT < 1) {
-      console.error('--count must be a positive integer');
-      process.exit(1);
-    }
-    queue = Array.from({ length: EXPLICIT_COUNT }, (_, i) => proxies[i % proxies.length]);
-    console.log(`\nCreating ${EXPLICIT_COUNT} account(s) across ${proxies.length} proxy/proxies (round-robin).\n`);
-  } else {
-    // Default: one account per unprovisioned proxy
-    const existing = sideshiftAccountService.getStatus().map(s => s.proxyUrl);
-    queue = proxies.filter(p => {
-      const url = buildProxyUrl(p);
-      const alreadyHas = existing.includes(url);
-      if (alreadyHas && !FORCE) {
-        console.log(`  [skip] ${url.replace(/\/\/.+@/, '//***@')} — already provisioned (use --force to add another)`);
-      }
-      return !alreadyHas || FORCE;
-    });
-
-    if (!queue.length) {
-      console.log('\nAll proxies are already provisioned. Run with --status to inspect.');
-      process.exit(0);
-    }
-    console.log(`\nProvisioning ${queue.length} proxy/account pair(s).\n`);
+  if (!pool.length) {
+    say('');
+    say('No exits in the pool, so there is no address to create an account from.');
+    say('Set PROXY_LIST or PROXY_LIST_URL and run "npm run proxies:refresh" first.');
+    return 1;
   }
 
-  console.log(`Rate limit: 3 accounts/min — waiting ${RATE_DELAY_MS / 1000} s between requests.\n`);
+  // One account per exit. An exit that already has one is left alone, since a
+  // second account on the same address buys nothing: the limits are per IP.
+  const taken = new Set(sideshiftAccountService.getStatus().map((s) => s.proxyKey).filter(Boolean));
+  const available = FORCE ? pool : pool.filter((p) => !taken.has(p.key));
+
+  if (!available.length) {
+    say('');
+    say(`Every exit in the pool already has an account (${taken.size}). Use --force to add another on the same exit.`);
+    return 0;
+  }
+
+  const wanted = COUNT === null ? available.length : COUNT;
+  if (!Number.isFinite(wanted) || wanted < 1) {
+    say('--count must be a positive number.');
+    return 1;
+  }
+  const queue = available.slice(0, wanted);
+
+  say(`${available.length} exit(s) without an account; creating ${queue.length}.`);
+  if (DELAY_MS > 0 && queue.length > 1) say(`Waiting ${DELAY_MS / 1000}s between requests.`);
+  say('');
+
+  if (DRY_RUN) {
+    say('Would create an account on each of:');
+    for (const proxy of queue) say(`  ${proxy.label}`);
+    say('');
+    say('Nothing was created.');
+    return 0;
+  }
 
   let created = 0;
-  let failed = 0;
+  const failed = [];
 
-  for (let i = 0; i < queue.length; i++) {
+  for (let i = 0; i < queue.length; i += 1) {
     const proxy = queue[i];
-    const proxyUrl = buildProxyUrl(proxy);
-    const maskedUrl = proxyUrl.replace(/\/\/.+@/, '//***@');
+    say(`[${i + 1}/${queue.length}] ${proxy.label}`);
 
-    console.log(`[${i + 1}/${queue.length}] Creating account via ${maskedUrl} ...`);
+    // Confirm the exit is really carrying the request before an account is
+    // tied to it. This is the check whose absence made the old script's
+    // accounts worthless.
+    const ip = await egressOf(proxy);
+    if (!ip) {
+      say('  skipped: the exit did not answer, so the account would have been created from this machine');
+      failed.push({ proxy, reason: 'exit unreachable' });
+      continue;
+    }
+    say(`  leaves from ${ip}`);
 
     try {
-      const { affiliateId, secret } = await createSideshiftAccount(proxyUrl);
-      const account = sideshiftAccountService.addAccount({ affiliateId, secret, proxyUrl });
-      console.log(`  [ok] affiliateId="${affiliateId}"  →  registered as "${account.id}"\n`);
-      created++;
-    } catch (err) {
-      console.error(`  [fail] ${err.message}\n`);
-      failed++;
+      const { affiliateId, secret } = await createAccount(proxy);
+      const account = sideshiftAccountService.addAccount({
+        affiliateId, secret, proxyKey: proxy.key, proxyLabel: proxy.label,
+      });
+      say(`  created ${affiliateId} as ${account.id}`);
+      created += 1;
+    } catch (error) {
+      say(`  failed: ${error.message}`);
+      failed.push({ proxy, reason: error.message });
     }
 
-    // Respect the 3/min rate limit — no delay needed after the last request
-    if (i < queue.length - 1) {
-      console.log(`  Waiting ${RATE_DELAY_MS / 1000} s before next request...`);
-      await sleep(RATE_DELAY_MS);
+    if (i < queue.length - 1 && DELAY_MS > 0) await sleep(DELAY_MS);
+  }
+
+  say('');
+  say(`Created ${created} account(s)${failed.length ? `, ${failed.length} failed` : ''}.`);
+
+  if (failed.length) {
+    say('');
+    const refused = failed.filter((f) => /ACCESS_DENIED|403/i.test(f.reason)).length;
+    if (refused) {
+      say(`${refused} were refused outright. SideShift does not serve US addresses; if the`);
+      say('pool\'s exits are US-based, no account created through them will be able to');
+      say('quote or shift either. See "SideShift and US addresses" in DEPLOYMENT.md.');
+    }
+    const unreachable = failed.filter((f) => f.reason === 'exit unreachable').length;
+    if (unreachable) {
+      say(`${unreachable} exits did not answer. Check the pool with "npm run proxies:check".`);
     }
   }
 
-  console.log(`\nDone. ${created} created, ${failed} failed.\n`);
-  console.log('Current account roster:\n');
-  printTable(sideshiftAccountService.getStatus().map(s => ({
-    id: s.id,
-    active: s.active,
-    proxy: s.proxyUrl.replace(/\/\/.+@/, '//***@'),
-    affiliateId: s.affiliateId,
-    totalRequests: s.requestCount,
-    lastUsed: s.lastUsed ?? 'never',
-  })));
+  if (created) {
+    say('');
+    say('The running server reads accounts.json at start-up, so restart it:');
+    say('  pm2 restart etheroute-api');
+  }
+
+  return failed.length && !created ? 1 : 0;
 }
 
-main().catch(err => {
-  console.error('Fatal error:', err.message);
+main().then((code) => process.exit(code)).catch((error) => {
+  say(`\n${error.stack || error.message}`);
   process.exit(1);
 });

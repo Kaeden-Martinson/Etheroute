@@ -48,8 +48,10 @@ pm2 restart etheroute-api                          # accounts.json is read at st
 #    Retiring all of them leaves the rotation empty, and the script refuses
 #    that unless you pass --allow-empty: getAccount() throws when nothing is
 #    active, so every SideShift quote and shift fails. Same-chain payouts and
-#    the DEX and THORChain routes keep working. Provision replacements first
-#    if SideShift payouts matter - but see the note below first.
+#    the DEX and THORChain routes keep working. To keep SideShift working,
+#    provision replacements first - see "Provisioning replacement accounts".
+node scripts/provision-accounts.js --count 5 --dry-run
+node scripts/provision-accounts.js --count 5
 
 # 3. Rotate the proxy credentials with your proxy provider.
 
@@ -743,24 +745,43 @@ Note that SideShift's rate limits (20 quotes, 5 shifts per minute) are
 **per IP address**, not per account - see their docs. Rotating accounts does
 not raise them; only distinct egress addresses do.
 
-### Provisioning replacement accounts does not currently work
+### Provisioning replacement accounts
 
-`scripts/provision-accounts.js` is the only way new accounts get created, and
-it cannot do the job as written:
+`scripts/provision-accounts.js` creates one account per exit in the proxy
+pool. An account is only worth having if it reaches SideShift from an address
+of its own — the limits are per IP, and US addresses are refused — so the
+script would rather create none than create accounts tied to the server's own
+address.
 
-- It reads `proxies/proxies.json`, the old per-exit file. The pool moved to the
-  Webshare backbone (`PROXY_LIST`, `PROXY_LIST_URL`, one host and many
-  usernames), so that file is absent or holds the pruned dead list.
-- It calls `fetch(url, { agent })` with an `https-proxy-agent`. Node's global
-  fetch **ignores** an `agent` option, so every account would be created from
-  the server's own address — which defeats the one thing a per-account proxy is
-  for, and from a US address SideShift refuses account creation anyway. This is
-  the same trap documented for the proxy pool: package fetch plus a package
-  dispatcher, or neither.
+```bash
+node scripts/provision-accounts.js --status            # the roster
+node scripts/provision-accounts.js --count 5 --dry-run # which exits it would use
+node scripts/provision-accounts.js --count 5           # create five
+pm2 restart etheroute-api                              # accounts.json is read at start-up
+```
 
-So retiring the exposed accounts is safe to do now, but `--allow-empty` means
-SideShift stays off until the provisioning path is rewritten onto
-`ProxyService`. Nothing else routes through it.
+Before each account it reads the exit's own address and prints it; an exit that
+does not answer is skipped rather than silently fired direct. `--delay` sets the
+gap between creations (default 20 s, the 3/min figure this script has always
+claimed — SideShift does not publish one). `--force` adds a second account on an
+exit that already has one, which buys nothing while the limits stay per IP.
+
+It refuses outright when `PROXY_MODE=off` or the pool is empty.
+
+**An account record no longer stores a proxy URL.** It stores `proxyKey` — the
+pool's identifier for an exit, `host:port#username` — and `proxyLabel` for
+printing. The credentials stay in the pool, so `data/accounts.json` carries no
+proxy password, and a list the provider reissues keeps working without
+rewriting every record. Records in the old shape still route through their
+stored URL. If an account's exit leaves the pool, its requests go direct and
+the server says so once, naming the label.
+
+Two things the version before this got wrong, both worth knowing because they
+failed silently: it read `proxies/proxies.json`, the per-exit file the backbone
+pool replaced, so on a current deploy it found no proxies at all; and it passed
+an `agent` to the global `fetch`, which **ignores** it, so every account it did
+create was created from the server's own address. `tests/sideshift-provision.test.js`
+pins both behaviours against a local proxy that counts what reaches it.
 
 ### SideShift and US addresses
 

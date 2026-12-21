@@ -82,10 +82,41 @@ class SideshiftAccountService {
 
   static get PROXY_COOLDOWN_MS() { return 10 * 60 * 1000; }
 
+  /**
+   * The exit an account leaves through, resolved from the proxy pool.
+   *
+   * A record stores `proxyKey` - host, port and username, the pool's own
+   * identifier for an exit - and not the URL. The credentials stay in the
+   * pool, which means accounts.json carries no proxy password, and a list
+   * the provider reissues keeps working without rewriting every record.
+   *
+   * `proxyUrl` is the old shape, kept so a record written before this still
+   * routes.
+   */
+  _poolAgent(account) {
+    if (!account.proxyKey) return undefined;
+    // Required here rather than at the top: ProxyService builds its pool in
+    // its constructor, and the two modules would otherwise load each other.
+    const ProxyService = require('./ProxyService');
+    const entry = ProxyService.proxies.find((p) => p.key === account.proxyKey);
+    if (!entry) {
+      if (!this.missingExits) this.missingExits = new Set();
+      if (!this.missingExits.has(account.proxyKey)) {
+        this.missingExits.add(account.proxyKey);
+        console.warn(`[SideshiftAccountService] "${account.id}" is paired with an exit that is not in the pool`
+          + ` (${account.proxyLabel || 'unlabelled'}); its requests go direct. Refresh the list, or retire the account.`);
+      }
+      return undefined;
+    }
+    return ProxyService.agentsFor(entry).httpsAgent;
+  }
+
   /** The agent for an account, or null while its proxy is cooling down. */
   _agentFor(account) {
     const until = this.proxyCooldowns[account.id] || 0;
     if (until > Date.now()) return null;
+    const fromPool = this._poolAgent(account);
+    if (fromPool !== undefined) return fromPool;
     return this._getAgent(account.proxyUrl);
   }
 
@@ -203,17 +234,22 @@ class SideshiftAccountService {
   }
 
   /**
-   * Add a new account entry (e.g. called programmatically when provisioning a new proxy).
+   * Add a new account, paired with the exit it was created through.
    *
-   * @param {{ affiliateId: string, secret: string, proxyUrl: string }} params
+   * Pass `proxyKey` and `proxyLabel` from the pool entry - the key routes,
+   * the label is what may be printed. `proxyUrl` is accepted only for the
+   * old shape; prefer the key, so no proxy password is written to disk.
+   *
+   * @param {{ affiliateId: string, secret: string, proxyKey?: string, proxyLabel?: string, proxyUrl?: string }} params
    * @returns {Object} The created account record
    */
-  addAccount({ affiliateId, secret, proxyUrl }) {
+  addAccount({ affiliateId, secret, proxyKey = null, proxyLabel = null, proxyUrl = null }) {
     const account = {
       id: `account_${Date.now()}`,
       affiliateId,
       secret,
-      proxyUrl,
+      ...(proxyKey ? { proxyKey, proxyLabel } : {}),
+      ...(proxyUrl ? { proxyUrl } : {}),
       active: true,
       requestCount: 0,
       lastUsed: null,
@@ -236,7 +272,10 @@ class SideshiftAccountService {
       return {
         id: a.id,
         affiliateId: a.affiliateId,
-        proxyUrl: a.proxyUrl,
+        // The label, never the URL: the URL carries the password, and the
+        // username is as much a secret when the two travel together.
+        proxy: a.proxyLabel || (a.proxyUrl ? 'a stored URL (old shape)' : null),
+        proxyKey: a.proxyKey || null,
         active: a.active,
         requestCount: a.requestCount,
         lastUsed: a.lastUsed,
