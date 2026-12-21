@@ -56,14 +56,92 @@ node scripts/provision-accounts.js --count 5
 # 3. Rotate the proxy credentials with your proxy provider.
 
 # 4. Purge the files from git history and force-push.
-pip install git-filter-repo
-git filter-repo --path data/ --path proxies/ --invert-paths --force
-git push origin --force --all
-git push origin --force --tags
+#    The full sequence is below, under "Purging the history".
 ```
 
 Every collaborator must re-clone after the force-push. Old clones still contain
 the secrets.
+
+### Purging the history
+
+Do this LAST: it rewrites every commit, so anything not yet pushed is easier to
+push first. Run it on a fresh mirror clone, never in your working copy -
+`filter-repo` expects a fresh clone and removes the `origin` remote as it goes.
+
+```bash
+pip install git-filter-repo
+cd /tmp && git clone --mirror https://github.com/<owner>/<repo>.git purge.git
+cd purge.git
+```
+
+Look before you cut. This lists every path ever added under the directories you
+are about to remove, so a file you meant to keep does not vanish with them:
+
+```bash
+git log --all --pretty=format: --name-only --diff-filter=A -- data proxies | sort -u
+git ls-tree -r HEAD --name-only | grep -E '^(data|proxies)/'
+```
+
+The second command is the important one: anything it prints is tracked *now* and
+would be deleted from the project, not just from history. On this repo it prints
+nothing, and the first prints four files - the three secret-bearing ones plus a
+`proxies/README.md` that was already deleted, so nothing current is lost.
+
+```bash
+git filter-repo --path data/ --path proxies/ --invert-paths --force
+```
+
+Then verify, before pushing anything. `git log` hiding a path does not prove the
+blob is gone, so check the objects themselves - collect the blob hashes from a
+clone that still has the old history:
+
+```bash
+# in the OLD clone: the blob behind each committed copy
+for c in $(git log --all --format=%h -- data/database.json); do
+  git rev-parse "$c:data/database.json"; done | sort -u
+
+# in the PURGED mirror: every one of those must be absent
+git cat-file -e <sha> && echo "STILL PRESENT" || echo "gone"
+```
+
+And that nothing else was damaged - the tree at HEAD must be byte-for-byte what
+it was:
+
+```bash
+git rev-parse HEAD^{tree}     # compare against the old clone's; they must match
+git rev-list --all --count    # the commit count must be unchanged
+```
+
+Only then:
+
+```bash
+git remote add origin https://github.com/<owner>/<repo>.git
+git push --mirror --force origin
+```
+
+`--mirror` pushes every ref and deletes remote refs the local copy does not
+have, which is what you want after a rewrite and is also why it is run from a
+mirror of the remote rather than from a working clone.
+
+Afterwards **re-clone everywhere** - your own machine and the server both. A
+`git pull` into an old clone merges the old history back in. On the server,
+`data/` is gitignored, so re-cloning does not touch the database; copy `.env`
+across and confirm with `npm run db:check -- --live --keys` that the restored
+checkout still opens its wallets.
+
+**Two things the purge does not do.** GitHub keeps rewritten commits reachable
+by their SHA for a while after a force-push - a direct `/commit/<sha>` URL can
+still serve them until its garbage collection runs, and only GitHub Support can
+force that. And any fork keeps its own complete copy, which no rewrite of yours
+can reach; check `forks_count` on the repo before relying on the purge.
+
+**It also removes the evidence one script reads.**
+`scripts/retire-sideshift-accounts.js` works out which secrets are published by
+reading `data/accounts.json` out of history. After the purge it cannot, and says
+so rather than reporting "nothing exposed" - which is why it stamps
+`exposedAt` / `exposedReason` / `exposedIn` onto each record the first time it
+runs. Run the retirement pass BEFORE the purge, or those stamps are the only
+record of which accounts were affected.
 
 **How it happened, so it does not happen twice.** Commit `72168c6` added
 `data/` to `.gitignore` *and* committed another 65,512 lines of
