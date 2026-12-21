@@ -235,6 +235,67 @@ describe('Restoring', () => {
   });
 });
 
+describe('An empty snapshot', () => {
+  // SQLite reads a 0-byte file as a valid, empty database: it opens and
+  // integrity_check says ok. A failed VACUUM INTO leaves one behind, so they
+  // accumulate among the snapshots looking sound. Restoring one empties the
+  // database and reports success - found on a live box holding two of them.
+  const emptySnapshot = (dir, name) => {
+    const file = path.join(dir, 'backups', name);
+    fs.writeFileSync(file, '');
+    return file;
+  };
+
+  test('is reported as EMPTY, not as ok', () => {
+    const dir = freshStore({ snapshot: true });
+    emptySnapshot(dir, 'database-2026-12-21T17-38-19-176Z.sqlite');
+    const { code, out } = run(CHECK, [], dir);
+    assert.match(out, /EMPTY\s+database-2026-12-21T17-38-19/);
+    assert.equal(code, 1, 'an empty snapshot is a finding, not a clean bill');
+    assert.match(out, /delete them/);
+  });
+
+  test('is never offered as the one to restore', () => {
+    const dir = freshStore({ snapshot: true });
+    // Sorts last, so it is "the latest" by the naming BackupService uses.
+    emptySnapshot(dir, 'database-2026-12-99T99-99-99-999Z.sqlite');
+    const { out } = run(CHECK, [], dir);
+    const advice = out.slice(out.indexOf('newest sound snapshot'));
+    assert.ok(!advice.includes('2026-12-99'), `the empty one is not recommended:\n${out}`);
+  });
+
+  test('restoring it is refused, and the data survives', () => {
+    const dir = freshStore({ snapshot: true });
+    emptySnapshot(dir, 'database-2026-12-99T99-99-99-999Z.sqlite');
+
+    const { code, out } = run(RESTORE, ['--latest'], dir);
+    assert.equal(code, 1, 'refused');
+    assert.match(out, /is empty - it holds no rows at all/);
+    assert.equal(rows(dir, 'wallets'), 40, 'the database is untouched');
+    assert.ok(
+      !fs.readdirSync(dir).some((f) => f.startsWith('database.pre-restore.')),
+      'and it refused before setting anything aside',
+    );
+  });
+
+  test('a failed snapshot does not leave one behind', () => {
+    // The source of them: VACUUM INTO creates the file before it writes.
+    // One damaged table, not a destroyed file: BackupService requires the
+    // store, so the database has to still open for the snapshot to be the
+    // thing that fails.
+    const dir = freshStore();
+    damageOneTable(path.join(dir, 'database.sqlite'), 'chainHealth');
+    const out = execFileSync(process.execPath, ['-e', `
+      const Backup = require(${JSON.stringify(path.join(ROOT, 'src/services/BackupService'))});
+      process.stdout.write(String(Backup.snapshot && Backup.snapshot()));
+    `], { cwd: ROOT, encoding: 'utf-8', env: { ...process.env, DATA_DIR: dir } }).trim();
+
+    assert.match(out, /null$/, 'the snapshot reports failure');
+    const left = fs.readdirSync(path.join(dir, 'backups'));
+    assert.deepStrictEqual(left, [], `no 0-byte file left behind: ${left}`);
+  });
+});
+
 describe('Wired so it cannot regress', () => {
   test('neither tool opens the store just to find out where it is', () => {
     // The bug itself: requiring src/config/database runs `new DatabaseSync`

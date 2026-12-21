@@ -73,7 +73,7 @@ function openReadOnly(file) {
 function inspect(file) {
   const out = {
     file, exists: false, size: 0, opens: false, integrity: null, damaged: false,
-    tables: [], unreadable: [], error: null,
+    empty: false, tables: [], unreadable: [], error: null,
   };
   if (!fs.existsSync(file)) return out;
   out.exists = true;
@@ -128,6 +128,19 @@ function inspect(file) {
   }
 
   try { conn.close(); } catch { /* already gone */ }
+
+  // An empty file is a VALID empty database as far as SQLite is concerned:
+  // it opens, integrity_check says ok, and nothing is wrong with it except
+  // that it holds nothing. A failed VACUUM INTO leaves one behind, so they
+  // turn up among the snapshots looking sound - and restoring one silently
+  // empties the database. Sound and useful are not the same question.
+  // Only for a file that is otherwise sound. A damaged database counts zero
+  // rows too - its table list is what failed to read - and calling that one
+  // "empty" would replace the careful damaged-file advice (stop the server,
+  // keep the file, salvage) with a breezy "restore a snapshot".
+  const total = out.tables.reduce((n, t) => n + t.rows, 0);
+  if (out.opens && !out.damaged && (out.size === 0 || total === 0)) out.empty = true;
+
   return out;
 }
 
@@ -139,7 +152,7 @@ function reportLive(result) {
   }
   say(`  ${bytes(result.size)}, modified ${ago(Date.now() - fs.statSync(result.file).mtimeMs)} ago`);
 
-  for (const sidecar of SIDECARS) {
+  for (const sidecar of result.file === DB_FILE ? SIDECARS : []) {
     if (!fs.existsSync(sidecar)) continue;
     const s = fs.statSync(sidecar);
     // An empty -wal means a clean checkpoint, and -shm is scratch either
@@ -161,7 +174,11 @@ function reportLive(result) {
     return;
   }
 
-  if (!result.damaged) {
+  if (result.empty) {
+    say('  integrity: ok, but the file is EMPTY - it holds no rows at all');
+    say('  Restoring this would empty the database. A failed snapshot leaves a');
+    say('  file like this behind; delete it so nothing picks it as "the latest".');
+  } else if (!result.damaged) {
     say('  integrity: ok');
   } else {
     say('  integrity: DAMAGED');
@@ -215,8 +232,11 @@ function reportSnapshots() {
     }
     const r = inspect(full);
     const rows = r.tables.reduce((n, t) => n + t.rows, 0);
-    say(`  ${r.damaged ? 'DAMAGED' : 'ok     '} ${name}  ${bytes(stat.size).padStart(9)}  ${age} old  ${rows} row(s)`);
-    (r.damaged ? damaged : sound).push(name);
+    const verdict = r.damaged ? 'DAMAGED' : r.empty ? 'EMPTY  ' : 'ok     ';
+    say(`  ${verdict} ${name}  ${bytes(stat.size).padStart(9)}  ${age} old  ${rows} row(s)`);
+    // An empty snapshot is not somewhere to restore from, so it does not
+    // count as sound - otherwise it can be recommended as "the newest".
+    (r.damaged || r.empty ? damaged : sound).push(name);
   }
   return { sound, damaged };
 }
@@ -235,9 +255,18 @@ function main() {
   if (!LIVE_ONLY) snaps = reportSnapshots();
 
   say('');
-  if (!live.damaged && live.exists) {
+  if (!live.damaged && !live.empty && live.exists) {
     say('The live database is sound.');
-    return snaps.damaged.length ? 1 : 0;
+    if (snaps.damaged.length) {
+      say(`${snaps.damaged.length} snapshot(s) are damaged or empty - delete them, so that`);
+      say('"restore the latest" cannot pick one.');
+      return 1;
+    }
+    return 0;
+  }
+  if (live.empty) {
+    say('The live database is empty. If that is not expected, restore a snapshot.');
+    return 1;
   }
   if (!live.exists) return 0;
 

@@ -103,6 +103,24 @@ function verifySnapshot(file) {
       console.error('Pick another snapshot - "node scripts/db-check.js" lists which are sound.');
       process.exit(1);
     }
+
+    // Sound is not the same as useful. An empty file is a valid empty
+    // database - it opens, integrity_check says ok - and a failed VACUUM
+    // INTO leaves one behind, so empty snapshots sit in the backups
+    // directory looking fine. Restoring one empties the database and the
+    // run reports success, which is the worst shape a bug can take here.
+    const names = conn.prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'meta'`,
+    ).all().map((r) => r.name);
+    let total = 0;
+    for (const name of names) total += conn.prepare(`SELECT COUNT(*) AS n FROM "${name}"`).get().n;
+    if (total === 0) {
+      console.error(`${path.basename(file)} is empty - it holds no rows at all.`);
+      console.error('Restoring it would empty the database. This is what a failed snapshot');
+      console.error('leaves behind; delete it, and pick one that "node scripts/db-check.js"');
+      console.error('reports as ok.');
+      process.exit(1);
+    }
   } catch (error) {
     console.error(`${path.basename(file)} could not be read: ${error.message}`);
     console.error('Pick another snapshot - "node scripts/db-check.js" lists which are sound.');

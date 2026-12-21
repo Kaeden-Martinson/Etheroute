@@ -235,6 +235,16 @@ That last point was a real gap: `restore.js` used to take its safety copy with
 `VACUUM INTO`, which throws on a corrupt file, so the tool died at line one on
 exactly the databases it exists to replace.
 
+**A 0-byte snapshot is not a snapshot.** SQLite reads an empty file as a
+valid, empty database: it opens and `integrity_check` says `ok`. `VACUUM INTO`
+creates its destination before it writes, so a snapshot that fails - a damaged
+source, a full disk - used to leave one behind, where it sat among the backups
+looking sound. Restoring it emptied the database and reported success.
+BackupService now removes the file when the snapshot fails, `db:check` reports
+such a file as `EMPTY` rather than `ok` and never recommends it, and
+`restore.js` refuses one outright. If any are already on the box, delete them -
+they sort by timestamp like any other, so `--latest` can pick one.
+
 **Causes worth ruling out**, roughly in order of likelihood here: a full disk
 (`df -h` — a failed write mid-checkpoint is the classic), two processes writing
 the same file (run **one instance only**; a script run while pm2 is up counts),

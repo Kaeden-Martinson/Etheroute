@@ -35,7 +35,19 @@ function snapshot() {
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const dest = path.join(BACKUP_DIR, `database-${stamp}.sqlite`);
-    db.snapshotTo(dest);
+    try {
+      db.snapshotTo(dest);
+    } catch (error) {
+      // VACUUM INTO creates the file before it writes to it, so a failure -
+      // a damaged source, a full disk - leaves a 0-byte file behind. SQLite
+      // reads an empty file as a valid empty database, so it sits among the
+      // snapshots looking sound, and restoring it empties the database
+      // while reporting success. Take it away rather than leave that there.
+      try {
+        if (fs.existsSync(dest) && fs.statSync(dest).size === 0) fs.unlinkSync(dest);
+      } catch { /* best effort - it is already the failure path */ }
+      throw error;
+    }
     prune();
     logger.info(`[BackupService] Snapshot written: ${path.basename(dest)}`);
     return dest;
