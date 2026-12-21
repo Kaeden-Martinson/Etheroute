@@ -33,6 +33,11 @@
  *
  * The account's record stores the exit's pool key, not its URL, so no proxy
  * password is written to disk.
+ *
+ * Each exit is vetted twice before an account is tied to it: it must report
+ * its own address, and SideShift must say it will serve that address. About
+ * one Webshare exit in five comes out of a country SideShift refuses, and
+ * finding that out from the create request means the exit is already spent.
  */
 'use strict';
 
@@ -118,6 +123,33 @@ async function createAccount(proxy) {
     throw new Error(`unexpected response shape: ${JSON.stringify(data).slice(0, 120)}`);
   }
   return { affiliateId: data.id, secret: data.secret };
+}
+
+/**
+ * Whether SideShift will serve this exit at all. It refuses some countries
+ * outright, and roughly one Webshare exit in five comes out of one - so
+ * without this the run ties an account to an exit, the create fails with
+ * ACCESS_DENIED, and the exit is spent for nothing. One cheap GET, before
+ * any account exists, turns that into a skip with a reason.
+ *
+ * Returns true when allowed, false when refused, and null when the check
+ * itself could not be made - which is not a refusal and must not be read as
+ * one, so the caller goes ahead and lets the create answer.
+ */
+async function allowsCreate(proxy) {
+  try {
+    const response = await undiciFetch('https://sideshift.ai/api/v2/permissions', {
+      headers: { Accept: 'application/json' },
+      dispatcher: ProxyService.dispatcherFor(proxy),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const data = await response.json();
+    if (data && data.error && data.error.code === 'ACCESS_DENIED') return false;
+    if (data && typeof data.createShift === 'boolean') return data.createShift;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** The address an exit actually leaves from, or null if it cannot be read. */
@@ -211,6 +243,15 @@ async function main() {
       continue;
     }
     say(`  leaves from ${ip}`);
+
+    // Ask before spending the exit. null means the question could not be
+    // put, not that the answer was no, so only an outright refusal skips.
+    const allowed = await allowsCreate(proxy);
+    if (allowed === false) {
+      say('  skipped: SideShift refuses this address (ACCESS_DENIED) - it serves no account from here');
+      failed.push({ proxy, reason: 'SideShift refuses the exit address' });
+      continue;
+    }
 
     try {
       const { affiliateId, secret } = await createAccount(proxy);

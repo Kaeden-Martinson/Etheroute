@@ -760,8 +760,19 @@ node scripts/provision-accounts.js --count 5           # create five
 pm2 restart etheroute-api                              # accounts.json is read at start-up
 ```
 
-Before each account it reads the exit's own address and prints it; an exit that
-does not answer is skipped rather than silently fired direct. `--delay` sets the
+Each exit is vetted twice before an account is tied to it. It must report its
+own address, which is printed, and SideShift must say it will serve that
+address — `GET /v2/permissions` through the same exit. About one Webshare exit
+in five comes out of a country SideShift refuses, and learning that from the
+create request means the exit is already spent. A refused exit is skipped with
+the reason; one that cannot answer either question is skipped rather than
+silently fired direct.
+
+A permissions check that fails to answer is *not* read as a refusal — the run
+goes ahead and lets the create request settle it. Treating "could not ask" as
+"no" would skip every exit the moment that endpoint had a bad minute.
+
+`--delay` sets the
 gap between creations (default 20 s, the 3/min figure this script has always
 claimed — SideShift does not publish one). `--force` adds a second account on an
 exit that already has one, which buys nothing while the limits stay per IP.

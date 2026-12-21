@@ -268,6 +268,30 @@ describe('The script', () => {
     assert.equal(run('--count', '0').code, 1);
   });
 
+  test('an exit SideShift refuses is skipped before an account is tied to it', () => {
+    const fs = require('node:fs');
+    const source = fs.readFileSync(SCRIPT, 'utf-8');
+
+    // The check exists, goes through the exit, and reads the refusal code
+    assert.match(source, /v2\/permissions/);
+    assert.match(source, /ACCESS_DENIED/);
+    assert.match(source, /dispatcher: ProxyService\.dispatcherFor\(proxy\)/);
+
+    // And it is consulted before the account is created, not after - the
+    // whole point is not to spend the exit on a create that cannot work.
+    const checkedAt = source.indexOf('await allowsCreate(proxy)');
+    const createdAt = source.indexOf('await createAccount(proxy)');
+    assert.ok(checkedAt > 0 && createdAt > 0, 'both calls are present');
+    assert.ok(checkedAt < createdAt, 'the permission check comes first');
+
+    // A check that could not be made is not a refusal. `=== false` and not a
+    // falsy test, because null means "could not ask" and must go ahead:
+    // treating it as a refusal would skip every exit the moment SideShift's
+    // permissions endpoint had a bad minute.
+    assert.match(source, /allowed === false/, 'only an outright refusal skips');
+    assert.ok(!/if \(!allowed\)/.test(source), 'a falsy test would skip on an unanswerable check');
+  });
+
   test('it reads the pool through ProxyService, not the retired per-exit file', () => {
     const fs = require('node:fs');
     const source = fs.readFileSync(SCRIPT, 'utf-8');
