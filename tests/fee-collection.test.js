@@ -223,6 +223,23 @@ describe('The sweep', () => {
     assert.strictEqual(summary.addresses.BTC, null);
   });
 
+  test('a wallet whose key is public is never swept - the gas would go to the sweeper', async () => {
+    sealed({ chain: 'ETH', address: '0x' + 'a'.repeat(40), balance: 0.02, serviceSubtractions: 0.05, isActive: false, compromisedReason: 'private key published in repository history' });
+    sealed({ chain: 'ETH', address: '0x' + 'b'.repeat(40), balance: 0.02, serviceSubtractions: 0.05 });
+
+    const dry = await svc.collect({ dryRun: true });
+    assert.deepStrictEqual(dry.planned.map((c) => c.address), ['0x' + 'b'.repeat(40)], 'only the wallet that is still ours');
+    const reasons = Object.fromEntries(dry.skipped.map((s) => [s.address, s.reason]));
+    assert.match(reasons['0x' + 'a'.repeat(40)], /key for this address is public/);
+
+    // The money is still on the books - the owner panel should keep showing
+    // it as held, because it is owed; it just can never be collected.
+    assert.strictEqual(svc.held().filter((r) => r.compromised).length, 1);
+
+    await svc.collect();
+    assert.deepStrictEqual(sent.map((s) => s.from), ['0x' + 'b'.repeat(40)]);
+  });
+
   test('collects what clears the thresholds, capped at what the wallet can spare, and says why the rest waits', async () => {
     const rich = sealed({ chain: 'ETH', address: '0x' + 'a'.repeat(40), balance: 0.02, serviceSubtractions: 0.05 }); // $60 held, wallet holds $60 less gas
     sealed({ chain: 'ETH', address: '0x' + 'b'.repeat(40), balance: 0.5, serviceSubtractions: 0.001 }); // $3: under the minimum

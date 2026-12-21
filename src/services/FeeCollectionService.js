@@ -192,11 +192,13 @@ class FeeCollectionService {
       const coin = chains.get(wallet.chain).symbol;
       const rate = PriceService.rateFor(wallet.chain) || 0;
       const closed = Boolean(wallet.closedAt);
+      // Its key is public, so whatever is held here cannot be collected.
+      const compromised = Boolean(wallet.compromisedReason);
       const coinHeld = Number(wallet.serviceSubtractions) || 0;
-      if (coinHeld > 0) rows.push({ walletId: wallet.id, clientId: wallet.clientId, chain: wallet.chain, address: wallet.address, asset: coin, held: coinHeld, onChain: Number(wallet.balance) || 0, usd: coinHeld * rate, closed });
+      if (coinHeld > 0) rows.push({ walletId: wallet.id, clientId: wallet.clientId, chain: wallet.chain, address: wallet.address, asset: coin, held: coinHeld, onChain: Number(wallet.balance) || 0, usd: coinHeld * rate, closed, compromised });
       for (const [symbol, amount] of Object.entries(wallet.serviceSubtractionsTokens || {})) {
         const tokenHeld = Number(amount) || 0;
-        if (tokenHeld > 0) rows.push({ walletId: wallet.id, clientId: wallet.clientId, chain: wallet.chain, address: wallet.address, asset: symbol, held: tokenHeld, onChain: Number((wallet.tokenBalances || {})[symbol]) || 0, usd: tokenHeld, closed });
+        if (tokenHeld > 0) rows.push({ walletId: wallet.id, clientId: wallet.clientId, chain: wallet.chain, address: wallet.address, asset: symbol, held: tokenHeld, onChain: Number((wallet.tokenBalances || {})[symbol]) || 0, usd: tokenHeld, closed, compromised });
       }
     }
     return rows;
@@ -239,6 +241,11 @@ class FeeCollectionService {
 
     for (const row of rows) {
       const skip = (reason) => skipped.push({ ...row, reason });
+      // A wallet whose key is public cannot be swept: the gas the send
+      // needs arrives at an address a bot is watching and is taken with
+      // everything else. The held figure stays on the books - it is still
+      // money the platform is owed - but it is never collected from here.
+      if (row.compromised) { skip('the key for this address is public - sweeping it would only pay the sweeper'); continue; }
       const address = this.addressFor(row.chain);
       if (!address) { skip(`no ${FeeCollectionService.envKeyFor(row.chain)} set`); continue; }
       // A closed wallet is emptied of whatever beats its gas; an open one
